@@ -119,6 +119,67 @@ def jb_prompt():
 
 # ------------------------------------------------------------------ upstream chat
 
+
+def _parse_sse_to_chat(raw: str):
+    """Some OpenAI-compatible upstreams always answer with SSE even when stream=false.
+    Assemble the streamed chunks into a single chat.completion dict."""
+    content = []
+    reasoning = []
+    tool_calls = {}
+    finish = None
+    usage = None
+    cid = None
+    model = None
+    created = None
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line.startswith("data:"):
+            continue
+        data = line[5:].strip()
+        if not data or data == "[DONE]":
+            continue
+        try:
+            obj = json.loads(data)
+        except Exception:
+            continue
+        cid = cid or obj.get("id")
+        model = model or obj.get("model")
+        created = created or obj.get("created")
+        if obj.get("usage"):
+            usage = obj["usage"]
+        for ch in obj.get("choices") or []:
+            d = ch.get("delta") or {}
+            if d.get("content"):
+                content.append(d["content"])
+            if d.get("reasoning_content"):
+                reasoning.append(d["reasoning_content"])
+            for tc in d.get("tool_calls") or []:
+                idx = tc.get("index", 0)
+                cur = tool_calls.setdefault(idx, {"id": tc.get("id"), "type": "function",
+                                                  "function": {"name": "", "arguments": ""}})
+                if tc.get("id"):
+                    cur["id"] = tc["id"]
+                fn = tc.get("function") or {}
+                if fn.get("name"):
+                    cur["function"]["name"] += fn["name"]
+                if fn.get("arguments"):
+                    cur["function"]["arguments"] += fn["arguments"]
+            if ch.get("finish_reason"):
+                finish = ch["finish_reason"]
+    msg = {"role": "assistant", "content": "".join(content)}
+    if reasoning:
+        msg["reasoning_content"] = "".join(reasoning)
+    if tool_calls:
+        msg["tool_calls"] = [tool_calls[k] for k in sorted(tool_calls)]
+    return {
+        "id": cid or "chatcmpl-sse",
+        "object": "chat.completion",
+        "created": created or int(time.time()),
+        "model": model or CFG.get("model"),
+        "choices": [{"index": 0, "message": msg, "finish_reason": finish or "stop"}],
+        "usage": usage or {},
+    }
+
 def _upstream_chat(messages, tools=None, tool_choice=None, effort=None, max_tokens=None,
                    temperature=None, timeout=None):
     up = CFG.get("upstream", {})
@@ -143,7 +204,11 @@ def _upstream_chat(messages, tools=None, tool_choice=None, effort=None, max_toke
     req = urllib.request.Request(url, data=json.dumps(payload).encode(), headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=timeout or CFG.get("timeout", 240)) as r:
-            return json.load(r)
+            ctype = (r.headers.get("Content-Type") or "").lower()
+            raw = r.read().decode("utf-8", "replace")
+            if "text/event-stream" in ctype or raw.lstrip().startswith("data:"):
+                return _parse_sse_to_chat(raw)
+            return json.loads(raw)
     except urllib.error.HTTPError as e:
         body = e.read().decode()
         sys.stderr.write("[jbproxy] upstream error %s: %s\n" % (e.code, body[:500]))
