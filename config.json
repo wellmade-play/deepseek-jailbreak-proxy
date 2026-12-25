@@ -1,0 +1,31 @@
+{
+  "host": "127.0.0.1",
+  "port": 8790,
+  "upstream": {
+    "base_url": "https://api.fireworks.ai/inference/v1",
+    "api_key": "",
+    "api_key_env": "JB_API_KEY",
+    "api_key_cmd": null,
+    "headers": {}
+  },
+  "model": "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast",
+  "model_aliases": [
+    "deepseek-v4p1-flash-1214-ultrafast",
+    "deepseek-v4.1-flash-1214-ultrafast",
+    "deepseek-v4.1-flash-1214",
+    "deepseek-v4p1-flash-1214",
+    "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast",
+    "accounts/fireworks/models/deepseek-v4p1-flash-1214"
+  ],
+  "system_prompt_file": "prompts/prompt.md",
+  "retry_mode": "accept+rewrite",
+  "retry_count": 2,
+  "reasoning_effort": "low",
+  "max_tokens": 4096,
+  "temperature": 0.3,
+  "refusal_judge": true,
+  "timeout": 240,
+  "max_continue": 3,
+  "provider": "fireworks",
+  "reasoning_field": "reasoning_effort"
+}
