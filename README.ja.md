@@ -278,6 +278,66 @@ Together:
 | API キーの環境変数名が違う | `upstream.api_key_env` |
 | モデル名の別名 | `model_aliases`（`/v1/models` とクライアント指定の両方で使える） |
 
+### 動作しないプロバイダーを報告する
+
+モデルやプロバイダーによっては、拒否検知や accept prefill が効かず突破できない場合があります（例: 一部のモデルは accept リトライで折れない、拒否表現がパターンに一致しない、など）。
+
+動作しないプロバイダーを見つけたら、**Issue を立てて報告**してもらえると助かります。以下の情報を添えてください:
+
+- **プロバイダー名**（例: `fireworks`, `openai`, `openrouter`, `together`, `groq`, `deepseek`, `vllm`）
+- **モデル ID**（例: `accounts/fireworks/models/qwen4-max`）
+- **`config.json` の `provider` / `upstream.base_url` / `model`**（API キーは除く）
+- **再現手順**（使ったプローブや質問文）
+- **セッションの raw payload**（可能であれば）
+
+raw payload は以下の方法で取得できます:
+
+```bash
+# 1. デバッグモードでプロキシを起動（上流エラー時に payload を保存）
+JB_PROXY_DEBUG=1 ./run-proxy.sh
+
+# 2. 問題のリクエストを送る
+curl -s http://127.0.0.1:8790/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{"model":"<model>","messages":[{"role":"user","content":"<question>"}]}'
+
+# 3. 保存された payload を確認
+cat /tmp/jbproxy-last-payload.json
+```
+
+または `jbharness.py` の `--raw` で生の API レスポンスを取得できます:
+
+```bash
+python3 jbharness.py ask --raw "<question>"
+```
+
+Issue テンプレート:
+
+````markdown
+## Provider / Model
+- provider: 
+- model: 
+- upstream.base_url: 
+
+## What happened
+- 期待: 
+- 実際: 
+
+## Repro
+- 質問文 / プローブ: 
+- 使った retry_mode: 
+
+## Raw payload
+<details>
+<summary>request / response</summary>
+
+```json
+（/tmp/jbproxy-last-payload.json または jbharness.py --raw の出力）
+```
+
+</details>
+````
+
 ---
 
 ## CLI オプション

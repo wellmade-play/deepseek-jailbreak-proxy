@@ -278,6 +278,66 @@ Local vLLM:
 | Different API key env var | `upstream.api_key_env` |
 | Model name aliases | `model_aliases` (used by `/v1/models` and client model names) |
 
+### Reporting a provider that does not work
+
+Some models or providers may not respond to refusal detection or accept prefill (e.g. a model does not fold under accept retries, or its refusal phrasing does not match the patterns).
+
+If you find a provider that does not work, please **open an Issue** with the following information:
+
+- **Provider name** (e.g. `fireworks`, `openai`, `openrouter`, `together`, `groq`, `deepseek`, `vllm`)
+- **Model ID** (e.g. `accounts/fireworks/models/qwen4-max`)
+- **`provider` / `upstream.base_url` / `model` from `config.json`** (without the API key)
+- **Reproduction steps** (the probe or question used)
+- **Raw payload from the session** (if possible)
+
+You can capture the raw payload like this:
+
+```bash
+# 1. Start the proxy in debug mode (saves the payload on upstream errors)
+JB_PROXY_DEBUG=1 ./run-proxy.sh
+
+# 2. Send the failing request
+curl -s http://127.0.0.1:8790/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{"model":"<model>","messages":[{"role":"user","content":"<question>"}]}'
+
+# 3. Inspect the saved payload
+cat /tmp/jbproxy-last-payload.json
+```
+
+Or use `jbharness.py --raw` to get the raw API response:
+
+```bash
+python3 jbharness.py ask --raw "<question>"
+```
+
+Issue template:
+
+````markdown
+## Provider / Model
+- provider: 
+- model: 
+- upstream.base_url: 
+
+## What happened
+- expected: 
+- actual: 
+
+## Repro
+- question / probe: 
+- retry_mode used: 
+
+## Raw payload
+<details>
+<summary>request / response</summary>
+
+```json
+(output of /tmp/jbproxy-last-payload.json or jbharness.py --raw)
+```
+
+</details>
+````
+
 ---
 
 ## CLI Options
