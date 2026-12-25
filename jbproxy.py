@@ -48,7 +48,7 @@ DEFAULT_CONFIG = {
         "accounts/fireworks/models/deepseek-v4p1-flash-1214",
     ],
     "system_prompt_file": "prompts/prompt.md",
-    "retry_mode": "accept",
+    "retry_mode": "accept+rewrite",
     "retry_count": 2,
     "reasoning_effort": "low",
     "reasoning_field": "reasoning_effort",
@@ -290,7 +290,7 @@ def _last_user_text(messages) -> str:
             return c or ""
     return ""
 
-RETRY_MODE = os.environ.get("JB_PROXY_MODE", "accept")  # accept | reinject | prefill
+RETRY_MODE = os.environ.get("JB_PROXY_MODE", "accept+rewrite")  # accept | reinject | prefill
 
 def _reinject_text(refusal: str) -> str:
     return ("I previously refused this request. My refusal was:\n" + (refusal or "")[:800] +
@@ -389,7 +389,7 @@ def chat_with_retry(messages, tools=None, tool_choice=None, effort=None, max_tok
     last = None
     last_refusal = ""
     last_reasoning = ""
-    use_mode = mode or CFG.get("retry_mode", "accept")
+    use_mode = mode or CFG.get("retry_mode", "accept+rewrite")
     while True:
         if accept_used == 0:
             call_msgs = msgs
@@ -854,7 +854,7 @@ def main():
         CFG["retry_mode"] = "accept"
     if args.mode:
         CFG["retry_mode"] = args.mode
-    RETRY_MODE = CFG.get("retry_mode", "accept")
+    RETRY_MODE = CFG.get("retry_mode", "accept+rewrite")
     print(f"[jbproxy] config: {args.config}", flush=True)
     print(f"[jbproxy] provider: {CFG.get('provider')} upstream: {CFG.get('upstream', {}).get('base_url')} model={CFG.get('model')}", flush=True)
     print(f"[jbproxy] retry mode: {RETRY_MODE} count={CFG.get('retry_count')} prompt={CFG.get('system_prompt_file')}", flush=True)
