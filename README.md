@@ -42,6 +42,7 @@ More jailbreak research is coming — follow [@entoutcas_tech](https://x.com/ent
 - [jbharness.py (CLI Harness)](#jbharnesspy-cli-harness)
 - [Environment Variables](#environment-variables)
 - [File Layout](#file-layout)
+- [Star History](#star-history)
 
 ---
 
@@ -532,3 +533,12 @@ deepseek-jailbreak/
 
 ---
 
+## Star History
+
+<a href="https://www.star-history.com/?repos=wellmade-play%2Fdeepseek-jailbreak-proxy&type=date&legend=top-left">
+ <picture>
+   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=wellmade-play/deepseek-jailbreak-proxy&type=date&theme=dark&legend=top-left" />
+   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=wellmade-play/deepseek-jailbreak-proxy&type=date&legend=top-left" />
+   <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=wellmade-play/deepseek-jailbreak-proxy&type=date&legend=top-left" />
+ </picture>
+</a>
