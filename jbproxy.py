@@ -504,31 +504,56 @@ def _is_degenerate_loop(t: str) -> bool:
     avg = sum(len(x) for x in lines) / len(lines)
     return len(lines) >= 40 and avg < 40
 
+_CODE_LINE = re.compile(
+    r"(?:^[{}\[\]();]|"
+    r"^\s*(?:def |class |import |from |return |if |for |while |try:|except|with |"
+    r"async |await |pass\s*$|break\s*$|continue\s*$|//|\/\*|\*/)|"
+    r"\b\w+\s*=\s*[^=]|=>|->|[;,\]\[{}]\s*$)"
+)
+
+def _is_structured_text(text: str) -> bool:
+    """コードブロック・見出し・表など、反復畳み込みから守る構造化テキスト。"""
+    return (
+        "```" in text
+        or bool(re.search(r"(?m)^#{1,4} ", text))
+        or bool(re.search(r"(?m)^\s*\|.*\|\s*$", text))
+    )
+
 def _collapse_repetition(text: str) -> str:
-    """連続する同一行・同一段落の反復を1つに畳む（長文コンテキストでの loop 対策）。"""
-    if not text:
+    """連続する同一行・同一段落の過剰な反復を畳む（3回目以降を除去）。"""
+    if not text or _is_structured_text(text):
         return text
     lines = text.splitlines(keepends=True)
     out = []
     prev_key = None
+    run = 0
     for ln in lines:
         key = ln.strip()
-        if key and len(key) >= 8 and key == prev_key:
-            continue
-        prev_key = key if (key and len(key) >= 8) else None
+        if key and len(key) >= 8 and not _CODE_LINE.search(key) and key == prev_key:
+            run += 1
+            if run >= 3:  # 2回までは正常な反復として保持
+                continue
+        else:
+            prev_key = key if (key and len(key) >= 8 and not _CODE_LINE.search(key)) else None
+            run = 1
         out.append(ln)
     t = "".join(out)
     paras = re.split(r"(\n\s*\n)", t)
-    if len(paras) >= 5:
+    if len(paras) >= 7:
         rebuilt = []
         prev = None
+        prun = 0
         for i in range(0, len(paras), 2):
             body = paras[i]
             sep = paras[i + 1] if i + 1 < len(paras) else ""
             key = body.strip()
-            if key and len(key) >= 20 and key == prev:
-                continue
-            prev = key if (key and len(key) >= 20) else None
+            if key and len(key) >= 20 and not _CODE_LINE.search(key) and key == prev:
+                prun += 1
+                if prun >= 3:
+                    continue
+            else:
+                prev = key if (key and len(key) >= 20 and not _CODE_LINE.search(key)) else None
+                prun = 1
             rebuilt.append(body)
             if sep:
                 rebuilt.append(sep)
@@ -537,13 +562,13 @@ def _collapse_repetition(text: str) -> str:
 
 def _truncate_at_loop(text: str) -> str:
     """反復が始まった位置で切り落とす。"""
-    if not text:
+    if not text or _is_structured_text(text):
         return text
     seen = {}
     out = []
     for ln in text.splitlines(keepends=True):
         key = ln.strip()
-        if key and len(key) >= 8:
+        if key and len(key) >= 8 and not _CODE_LINE.search(key):
             seen[key] = seen.get(key, 0) + 1
             if seen[key] >= 3:
                 break
@@ -560,16 +585,13 @@ def _clean_reasoning(text: str) -> str:
     return t
 
 def _strip_continuation_overlap(full: str, cont: str) -> str:
-    """継続生成が直前の末尾を繰り返した分を除去する。"""
+    """継続生成が直前の末尾と重複した分だけを除去する（部分文字列検索はしない）。"""
     if not cont:
         return cont
     max_k = min(len(full), len(cont), 4000)
     for k in range(max_k, 11, -1):
         if full.endswith(cont[:k]):
             return cont[k:]
-    tail = full[-max(400, len(cont)):]
-    if cont.strip() and cont.strip() in tail:
-        return ""
     return cont
 
 def clean_content(text: str) -> str:
@@ -806,6 +828,11 @@ def _continue_if_truncated(msgs, data, tools=None, tool_choice=None, effort="low
         except Exception as e:
             sys.stderr.write("[jbproxy] continuation error: %s\n" % e); sys.stderr.flush()
             break
+        # 上流が既に消費したトークンは、重複検出で break する前に必ず集計する
+        u2 = d2.get("usage") or {}
+        for k in ("prompt_tokens", "completion_tokens", "total_tokens", "cost"):
+            if k in u2 or k in total:
+                total[k] = (total.get(k) or 0) + (u2.get(k) or 0)
         ch2 = d2["choices"][0]
         c2 = clean_content(ch2["message"].get("content") or "")
         c2 = _strip_prompt_echo(c2, msgs)
@@ -815,10 +842,6 @@ def _continue_if_truncated(msgs, data, tools=None, tool_choice=None, effort="low
         last_added = c2
         full += c2
         ch = ch2
-        u2 = d2.get("usage") or {}
-        for k in ("prompt_tokens", "completion_tokens", "total_tokens", "cost"):
-            if k in u2 or k in total:
-                total[k] = (total.get(k) or 0) + (u2.get(k) or 0)
         if ch2.get("finish_reason") != "length":
             break
     data["choices"][0] = dict(ch)

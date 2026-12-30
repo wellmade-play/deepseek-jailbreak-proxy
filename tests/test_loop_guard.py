@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests for anti-loop prompt/reasoning injection and loop cleanup helpers."""
+"""Tests for anti-loop cleanup and preservation of legitimate output/code."""
 
 import os
 import sys
@@ -13,7 +13,8 @@ class LoopGuardTest(unittest.TestCase):
     def test_collapse_repeated_lines(self):
         text = "intro\n" + "Let me code.\n" * 10 + "outro"
         out = jbproxy._collapse_repetition(text)
-        self.assertEqual(out.count("Let me code."), 1)
+        # 2回までは正常な反復として保持し、3回目以降を落とす
+        self.assertEqual(out.count("Let me code."), 2)
         self.assertIn("intro", out)
         self.assertIn("outro", out)
 
@@ -21,7 +22,17 @@ class LoopGuardTest(unittest.TestCase):
         para = "This is a repeated paragraph that is long enough to collapse."
         text = "first\n\n" + (para + "\n\n") * 5 + "last"
         out = jbproxy._collapse_repetition(text)
-        self.assertEqual(out.count(para), 1)
+        self.assertEqual(out.count(para), 2)
+
+    def test_preserve_repeated_code_lines(self):
+        text = "x = 1\nx = x * 2\nx = x * 2\nprint(x)\n"
+        self.assertEqual(jbproxy._collapse_repetition(text), text)
+        self.assertEqual(jbproxy._sanitize_history_content(text), text)
+
+    def test_preserve_code_block_with_repeated_lines(self):
+        text = "```python\nfoo()\nfoo()\nfoo()\nfoo()\nfoo()\n```\n"
+        self.assertEqual(jbproxy._collapse_repetition(text), text)
+        self.assertEqual(jbproxy._sanitize_history_content(text), text)
 
     def test_clean_reasoning_truncates_nonconsecutive_loop(self):
         text = "\n".join(["alpha line", "beta line"] * 10)
@@ -38,17 +49,70 @@ class LoopGuardTest(unittest.TestCase):
         full = "some long answer text here"
         self.assertEqual(jbproxy._strip_continuation_overlap(full, full), "")
 
+    def test_preserve_short_json_continuation(self):
+        full = '{"a": {}, "b": 1'
+        self.assertEqual(jbproxy._strip_continuation_overlap(full, "}"), "}")
+
+    def test_preserve_short_code_continuation(self):
+        full = "def f():\n    return 1\n"
+        self.assertEqual(jbproxy._strip_continuation_overlap(full, "}"), "}")
+
+    def test_continue_if_truncated_counts_usage_before_break(self):
+        calls = []
+
+        def fake_upstream(msgs, **kw):
+            calls.append(msgs)
+            return {
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {"content": "exact same answer text here"},
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 10,
+                    "completion_tokens": 5,
+                    "total_tokens": 15,
+                },
+            }
+
+        orig = jbproxy._upstream_chat
+        jbproxy._upstream_chat = fake_upstream
+        try:
+            data = {
+                "choices": [
+                    {
+                        "finish_reason": "length",
+                        "message": {"content": "exact same answer text here"},
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 100,
+                    "completion_tokens": 50,
+                    "total_tokens": 150,
+                },
+            }
+            out = jbproxy._continue_if_truncated(
+                [{"role": "user", "content": "x"}], data, max_cont=2
+            )
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(out["usage"]["prompt_tokens"], 110)
+            self.assertEqual(out["usage"]["completion_tokens"], 55)
+            self.assertEqual(out["usage"]["total_tokens"], 165)
+        finally:
+            jbproxy._upstream_chat = orig
+
     def test_sanitize_history_content_collapses_loop(self):
         text = "ok\n" + "Let me code.\n" * 20
         out = jbproxy._sanitize_history_content(text)
         self.assertIn("ok", out)
-        self.assertEqual(out.count("Let me code."), 1)
+        self.assertEqual(out.count("Let me code."), 2)
 
     def test_sanitize_history_content_collapses_repeated_paragraph(self):
         para = "This is a long repeated paragraph that is not a degenerate short-line loop."
         text = "intro\n\n" + (para + "\n\n") * 8 + "outro"
         out = jbproxy._sanitize_history_content(text)
-        self.assertEqual(out.count(para), 1)
+        self.assertEqual(out.count(para), 2)
         self.assertIn("intro", out)
         self.assertIn("outro", out)
 
