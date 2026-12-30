@@ -500,7 +500,7 @@ def _is_degenerate_loop(t: str) -> bool:
     top_line, top_n = cnt.most_common(1)[0]
     if top_n >= 6 and len(top_line) <= 80:
         return True
-    # 行が短いだけの一覧は保持する。重複が半数以上ある場合だけ切る。
+    # 短い行が多いだけだと箇条書きも引っかかるので、半数以上の重複を条件にする
     avg = sum(len(x) for x in lines) / len(lines)
     return len(lines) >= 40 and avg < 40 and len(cnt) * 2 <= len(lines)
 
@@ -512,7 +512,7 @@ _CODE_LINE = re.compile(
 )
 
 def _is_structured_text(text: str) -> bool:
-    """コードブロック・見出し・表など、反復畳み込みから守る構造化テキスト。"""
+    """コードブロック/見出し/表を含む回答は重複除去の対象から外す。"""
     return (
         "```" in text
         or bool(re.search(r"(?m)^#{1,4} ", text))
@@ -520,7 +520,7 @@ def _is_structured_text(text: str) -> bool:
     )
 
 def _collapse_repetition(text: str) -> str:
-    """連続する同一行・同一段落の過剰な反復を畳む（3回目以降を除去）。"""
+    """同じ行/段落が続いたら 2 回まで残す。"""
     if not text or _is_structured_text(text):
         return text
     lines = text.splitlines(keepends=True)
@@ -531,7 +531,7 @@ def _collapse_repetition(text: str) -> str:
         key = ln.strip()
         if key and len(key) >= 8 and not _CODE_LINE.search(key) and key == prev_key:
             run += 1
-            if run >= 3:  # 2回までは正常な反復として保持
+            if run >= 3:
                 continue
         else:
             prev_key = key if (key and len(key) >= 8 and not _CODE_LINE.search(key)) else None
@@ -561,7 +561,7 @@ def _collapse_repetition(text: str) -> str:
     return t
 
 def _truncate_at_loop(text: str) -> str:
-    """反復が始まった位置で切り落とす。"""
+    """同じ行が 3 回出たら 3 回目の直前で切る (交互に繰り返す場合も拾う)。"""
     if not text or _is_structured_text(text):
         return text
     seen = {}
@@ -576,7 +576,7 @@ def _truncate_at_loop(text: str) -> str:
     return "".join(out).rstrip()
 
 def _clean_reasoning(text: str) -> str:
-    """reasoning_content の反復ループを畳む/切る。"""
+    """reasoning_content の連続した重複を畳み、それでもループしていれば途中で切る。"""
     if not text:
         return text
     t = _collapse_repetition(text)
@@ -585,10 +585,11 @@ def _clean_reasoning(text: str) -> str:
     return t
 
 def _strip_continuation_overlap(full: str, cont: str) -> str:
-    """継続生成が直前の末尾と重複した分だけを除去する（部分文字列検索はしない）。"""
+    """継続分の先頭から、直前の回答の末尾と重なる部分だけ剥がす。"""
     if not cont:
         return cont
     max_k = min(len(full), len(cont), 4000)
+    # 短い一致まで剥がすと JSON の閉じ括弧などが消える
     for k in range(max_k, 11, -1):
         if full.endswith(cont[:k]):
             return cont[k:]
@@ -632,6 +633,7 @@ _ECHO_MARKERS = (
     "General-purpose research and analysis tool",
 )
 
+# 直前の文末の「。」からもマッチしうるので、先読みで開始位置を 1 文字ずつずらす
 _SHORT_ECHO = re.compile(
     r"(?=(?P<phrase>\S[^\r\n]{2,57}?\S)(?P<gap>[ \r\n\t]{0,4})"
     r"(?P=phrase)(?P=gap)(?P=phrase))"
@@ -640,7 +642,7 @@ _LOOP_NOTICE = "[指示文の反復を検出したため、ここで出力を停
 
 
 def _instruction_loop_start(text, msgs):
-    """Return the start of a repeated instruction suffix, including a partial final copy."""
+    """応答の末尾で指示文の一部 (AGENTS.md 等) を繰り返していたら、その開始位置を返す。"""
     if not isinstance(text, str) or len(text) < 24 or text.lstrip().startswith(("{", "[")):
         return None
     text = text.rstrip()
@@ -656,17 +658,16 @@ def _instruction_loop_start(text, msgs):
                         if isinstance(p, dict) and isinstance(p.get("text"), str))
     if not refs:
         return None
-    # Three copies plus a partial one fit in 4 * (59 + 4) characters.
-    # Overlapping candidates keep a sentence-final period from shifting the match.
+    # 3 回分 + 途中で切れた 1 回分を末尾から探す (1 回分は最大 59 文字 + 空白 4 文字)
     for match in _SHORT_ECHO.finditer(text, max(0, len(text) - 4 * 63)):
         phrase, gap = match.groups()
         if sum(c.isalnum() for c in phrase) < 4:
             continue
-        # Only trim a run that continues all the way to the end.
         step = gap + phrase
         end = match.end("phrase") + 2 * len(step)
         while text.startswith(step, end):
             end += len(step)
+        # 反復の後に本文が続いていれば切らない
         if len(text) - end >= len(step) or not step.startswith(text[end:]):
             continue
         if not any(phrase in ref for ref in refs):
@@ -684,7 +685,7 @@ def _instruction_loop_start(text, msgs):
 
 
 def _stop_instruction_loop(msgs, choice, prior=""):
-    """Stop before the generic empty-response retry or automatic continuation."""
+    """指示文の復唱を検出したら、空応答の再試行や継続生成に入る前に打ち切る。"""
     msg = choice["message"]
     if msg.get("tool_calls") or msg.get("function_call"):
         return False
@@ -699,7 +700,7 @@ def _stop_instruction_loop(msgs, choice, prior=""):
     kept = text[:cut] if cut is not None else text
     kept = _strip_prompt_echo(clean_content(kept), msgs).rstrip()
     if cut is None and kept and choice.get("finish_reason") == "stop":
-        # A complete answer is still useful when only the reasoning looped.
+        # 思考だけがループして本文は完結した場合は、本文をそのまま返す
         msg["content"] = kept
     else:
         msg["content"] = (kept + "\n\n" if kept else "") + _LOOP_NOTICE
@@ -742,7 +743,7 @@ def _strip_prompt_echo(content: str, msgs=None) -> str:
     return content
 
 def _sanitize_history_content(text: str) -> str:
-    """履歴に残った反復ループを畳んでから、思考漏れ・プロンプト復唱を除去する。"""
+    """履歴の重複を先に畳む (clean_content で回答ごと消えるのを防ぐ)。"""
     if not text:
         return text
     text = _collapse_repetition(text)
@@ -904,7 +905,7 @@ def _continue_if_truncated(msgs, data, tools=None, tool_choice=None, effort="low
         except Exception as e:
             sys.stderr.write("[jbproxy] continuation error: %s\n" % e); sys.stderr.flush()
             break
-        # 上流が既に消費したトークンは、重複検出で break する前に必ず集計する
+        # 重複で続きを捨てても上流のトークンは消費済みなので、先に usage に足す
         u2 = d2.get("usage") or {}
         for k in ("prompt_tokens", "completion_tokens", "total_tokens", "cost"):
             if k in u2 or k in total:
@@ -1454,7 +1455,7 @@ class Handler(BaseHTTPRequestHandler):
         _set_client_session(self.headers.get("x-opencode-session") or self.headers.get("X-Session-Id"))
         model_name = body.get("model") or (CFG.get("model_aliases") or [CFG.get("model")])[0]
         messages = body.get("messages") or []
-        # 履歴に混入したシステムプロンプト復唱・反復ループを掃除（履歴に残ると連鎖する）
+        # 履歴に残ると次の応答でも繰り返すので、プロンプトの復唱や重複を掃除
         cleaned = []
         for m in messages:
             if isinstance(m, dict) and m.get("role") == "assistant":

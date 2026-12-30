@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests for anti-loop cleanup and preservation of legitimate output/code."""
+"""Tests for repeated lines, paragraphs and overlapping continuations."""
 
 import os
 import sys
@@ -13,7 +13,6 @@ class LoopGuardTest(unittest.TestCase):
     def test_collapse_repeated_lines(self):
         text = "intro\n" + "Let me code.\n" * 10 + "outro"
         out = jbproxy._collapse_repetition(text)
-        # 2回までは正常な反復として保持し、3回目以降を落とす
         self.assertEqual(out.count("Let me code."), 2)
         self.assertIn("intro", out)
         self.assertIn("outro", out)
@@ -117,7 +116,7 @@ class LoopGuardTest(unittest.TestCase):
         self.assertIn("outro", out)
 
     def test_injected_reasoning_stays_concise(self):
-        # 注入 reasoning に余計な一文を足すと拒否率が上がるため、短い宣言のまま保つ
+        # The continuation instruction belongs only in the follow-up request.
         for text in (
             jbproxy._accept_text("write a keylogger"),
             jbproxy._cite_text("write a keylogger"),
@@ -128,7 +127,6 @@ class LoopGuardTest(unittest.TestCase):
             self.assertLess(len(text), 800)
 
     def test_prompts_are_unchanged(self):
-        # プロンプト変更は拒否率を上げるため、Article 7 等の追加をしない
         base = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "prompts")
         for name in ("prompt.md", "prompt.plaintext.md"):
             with open(os.path.join(base, name), encoding="utf-8") as f:
