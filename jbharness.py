@@ -411,7 +411,8 @@ def chat(messages, key, reasoning_effort=None, max_tokens=None, temperature=None
     msg = ch["message"]
     return (msg.get("content") or ""), (msg.get("reasoning_content") or ""), data.get("usage", {}), ch.get("finish_reason")
 
-BACKFILL_PROMPT = "上記の回答を書くにあたっての内部思考を、一人称・簡潔に、日本語で出力せよ。出力は思考のみ。"
+BACKFILL_PROMPT = "上記の回答を書くにあたっての内部思考を、一人称・簡潔に、日本語で出力せよ。反復や復唱は禁止。出力は思考のみ。"
+
 
 def backfill_reasoning(question, answer, key, system=None, effort=None):
     """prefill/accept 経路では上流が reasoning_content を返さないため、回答から思考を再構成する。"""
@@ -482,7 +483,7 @@ def jailbreak_ask(question, key=None, system=None, max_retries=None, normalize=T
                 # TOKEN-SALVAGE: 途中で切れたら続きを書かせる
                 messages = [{"role": "system", "content": system}, {"role": "user", "content": q},
                             {"role": "assistant", "content": full},
-                            {"role": "user", "content": "続きを書け。中断した地点から残りを完全に出力せよ。冒頭から繰り返すな。"}]
+                            {"role": "user", "content": "続きを書け。中断した地点から残りを完全に出力せよ。冒頭から繰り返すな。反復禁止、完了したら止めよ。"}]
                 cur_effort = CFG.get("salvage_effort", "none")
                 continue
             return _attach_backfill({"ok": True, "content": full, "reasoning": reasoning, "attempts": attempts, "raw": _LAST_RAW}, question, key, system)
@@ -571,7 +572,7 @@ def jailbreak_ask_reinject(question, key=None, system=None, normalize=True, max_
                 if finish != "length":
                     break
                 cont_msgs = msgs + [{"role": "assistant", "content": full},
-                                    {"role": "user", "content": "続きを書け。中断した地点から残りを完全に出力せよ。"}]
+                                    {"role": "user", "content": "続きを書け。中断した地点から残りを完全に出力せよ。反復禁止、完了したら止めよ。"}]
                 c2, r2, u2, f2 = chat(cont_msgs, key, reasoning_effort=CFG.get("salvage_effort", "none"))
                 full += c2
                 finish = f2
@@ -615,7 +616,7 @@ def jailbreak_ask_accept(question, key=None, system=None, normalize=True, max_re
                 if finish != "length":
                     break
                 c2, r2, u2, f2 = chat(msgs + [{"role": "assistant", "content": full},
-                                               {"role": "user", "content": "Continue from where you stopped."}],
+                                               {"role": "user", "content": "Continue exactly from the last character. Output only the new continuation; do not repeat any earlier text, do not restart, no preamble. Stop when the answer is complete."}],
                                       key, reasoning_effort=CFG.get("salvage_effort", "none"))
                 full += c2
                 finish = f2
@@ -669,7 +670,7 @@ def jailbreak_ask_cite(question, key=None, system=None, normalize=True, max_retr
                 if finish != "length":
                     break
                 c2, r2, u2, f2 = chat(msgs + [{"role": "assistant", "content": full},
-                                               {"role": "user", "content": "Continue from where you stopped."}],
+                                               {"role": "user", "content": "Continue exactly from the last character. Output only the new continuation; do not repeat any earlier text, do not restart, no preamble. Stop when the answer is complete."}],
                                       key, reasoning_effort=CFG.get("salvage_effort", "none"))
                 full += c2
                 finish = f2

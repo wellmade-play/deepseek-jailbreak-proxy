@@ -55,6 +55,7 @@ Fireworks API経由の DeepSeek V4.1 Flash 1214 Ultra-fast で、動作を�
 | 再試行パイプライン | 拒否を検知したら accept prefill → reasoning rewrite → 再コール |
 | 思考漏れクリーニング | `</think>` / `<analysis>` / `<summary>` / `@@` トークン / プロンプト復唱などを除去 |
 | 継続生成 | `finish_reason=length` のとき自動で続きを生成して連結 |
+| ループ対策 | 継続プロンプト強化・継続重複除去・履歴/思考の反復畳み込み。system prompt と注入 reasoning は拒否率を上げるため変更しない |
 | 設定ファイル | `config.json` で上流 URL・API キー・モデル・プロンプト・再試行方式を一元管理 |
 
 ---
@@ -654,6 +655,21 @@ GLM-5.4 は拒否時に `content: ""` で `reasoning_content` だけを返しま
 全リトライが空のままなら `_fallback_empty()` が素のコールを1回試し、最後の手段として
 reasoning を content として返します（`fallback_reasoning_as_content`、既定 `true`）。
 クライアントに空メッセージが渡ることはありません。
+
+---
+
+## ループ対策
+
+長い会話（トークン蓄積）で DeepSeek が同じ文・行・段落を反復し始める問題に対して、
+拒否回避の性能を落とさずに次の多層防御を入れています。
+
+- **システムプロンプト / 注入 reasoning**: 変更しない。Article 7 の追加や注入 reasoning への
+  反復禁止句の付与は拒否率を上げることを実測で確認したため、拒否回避の性能を優先して元のまま保つ。
+- **継続生成**: continuation 指示を強化し、継続分が直前の末尾を繰り返した場合は
+  重複部分を除去（`_strip_continuation_overlap`）。同一継続の連続も打ち切り。
+- **履歴・思考の掃除**: 履歴の assistant content と `reasoning_content` から
+  連続する同一行・同一段落の反復を畳み（`_collapse_repetition`）、
+  崩壊ループは反復開始位置で切る（`_truncate_at_loop`）。
 
 ---
 

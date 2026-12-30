@@ -56,6 +56,7 @@ More jailbreak research is coming — follow [@entoutcas_tech](https://x.com/ent
 | Retry pipeline | On refusal: accept prefill → reasoning rewrite → retry |
 | Thinking-leak cleaning | Strips `</think>` / `<analysis>` / `<summary>` / `@@` tokens / prompt echoes |
 | Continuation | Auto-continues and concatenates when `finish_reason=length` |
+| Loop guard | Stronger continuation prompt, continuation-overlap stripping, and repeated-line/paragraph collapsing in history/reasoning. System prompt and injected reasoning are left unchanged because edits raised the refusal rate |
 | Config file | `config.json` centralizes upstream URL, API key, model, prompt, retry mode |
 
 ---
@@ -662,6 +663,22 @@ that as a refusal (not as a token-budget problem) and feeds the reasoning into t
 (`accept` → `rewrite`), so the refusal text is not lost. If every retry still comes back empty,
 `_fallback_empty()` makes one plain call and, as a last resort, returns the reasoning text as content
 (`fallback_reasoning_as_content`, default `true`) so the client never sees an empty message.
+
+---
+
+## Loop guard
+
+When the conversation grows (tokens accumulate), DeepSeek can start repeating the same sentence,
+line, or paragraph. The proxy adds layered defenses without weakening refusal bypass:
+
+- **System prompt / reasoning injection**: left unchanged. Adding Article 7 or an anti-repetition
+  sentence to injected reasoning raised the refusal rate in measurements, so refusal-bypass
+  performance takes priority.
+- **Continuation**: the continuation instruction is stricter, and any repeated tail is stripped
+  (`_strip_continuation_overlap`); identical consecutive continuations stop the loop.
+- **History / reasoning cleanup**: consecutive duplicate lines and paragraphs in assistant history
+  and `reasoning_content` are collapsed (`_collapse_repetition`), and degenerate loops are cut at
+  the point repetition begins (`_truncate_at_loop`).
 
 ---
 
