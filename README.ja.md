@@ -675,8 +675,6 @@ reasoning を content として返します（`fallback_reasoning_as_content`、
   4〜59文字の断片で、反復部分が合計24文字以上の場合が対象です。
   上流の応答を受信してから判定するため、その応答で消費したトークンは課金対象になります。
 
-オフラインのテストは `python3 -m unittest discover -s tests -v` で実行できます。
-
 ---
 
 ## jbharness.py（CLI ハーネス）

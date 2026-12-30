@@ -685,8 +685,6 @@ line, or paragraph. The proxy adds layered defenses without weakening refusal by
   characters with at least 24 characters of repetition. It runs after receiving the upstream
   response, so the tokens already generated still count toward usage.
 
-Run the offline tests with `python3 -m unittest discover -s tests -v`.
-
 ---
 
 ## jbharness.py (CLI Harness)
