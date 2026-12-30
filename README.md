@@ -679,6 +679,13 @@ line, or paragraph. The proxy adds layered defenses without weakening refusal by
 - **History / reasoning cleanup**: consecutive duplicate lines and paragraphs in assistant history
   and `reasoning_content` are collapsed (`_collapse_repetition`), and degenerate loops are cut at
   the point repetition begins (`_truncate_at_loop`).
+- **Instruction echoes**. If a short phrase from a system or developer message (for example,
+  an `AGENTS.md` rule) repeats at least three times at the end of a response, the proxy keeps
+  the preceding answer and stops automatic continuation. This check covers phrases of 4–59
+  characters with at least 24 characters of repetition. It runs after receiving the upstream
+  response, so the tokens already generated still count toward usage.
+
+Run the offline tests with `python3 -m unittest discover -s tests -v`.
 
 ---
 

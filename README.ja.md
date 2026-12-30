@@ -670,6 +670,12 @@ reasoning を content として返します（`fallback_reasoning_as_content`、
 - **履歴・思考の掃除**: 履歴の assistant content と `reasoning_content` から
   連続する同一行・同一段落の反復を畳み（`_collapse_repetition`）、
   崩壊ループは反復開始位置で切る（`_truncate_at_loop`）。
+- **指示文の復唱**：`AGENTS.md` などから `system` / `developer` に入った短い文が
+  回答の末尾で3回以上連続したとき、反復前の本文を残して自動継続を停止します。
+  4〜59文字の断片で、反復部分が合計24文字以上の場合が対象です。
+  上流の応答を受信してから判定するため、その応答で消費したトークンは課金対象になります。
+
+オフラインのテストは `python3 -m unittest discover -s tests -v` で実行できます。
 
 ---
 

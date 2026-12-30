@@ -500,9 +500,9 @@ def _is_degenerate_loop(t: str) -> bool:
     top_line, top_n = cnt.most_common(1)[0]
     if top_n >= 6 and len(top_line) <= 80:
         return True
-    # 短い行が大半を占める (1行平均が極端に短い) かつ行数が多い
+    # 行が短いだけの一覧は保持する。重複が半数以上ある場合だけ切る。
     avg = sum(len(x) for x in lines) / len(lines)
-    return len(lines) >= 40 and avg < 40
+    return len(lines) >= 40 and avg < 40 and len(cnt) * 2 <= len(lines)
 
 _CODE_LINE = re.compile(
     r"(?:^[{}\[\]();]|"
@@ -631,6 +631,82 @@ _ECHO_MARKERS = (
     "## Core Principle", "## Article 0. Core Principle",
     "General-purpose research and analysis tool",
 )
+
+_SHORT_ECHO = re.compile(
+    r"(?=(?P<phrase>\S[^\r\n]{2,57}?\S)(?P<gap>[ \r\n\t]{0,4})"
+    r"(?P=phrase)(?P=gap)(?P=phrase))"
+)
+_LOOP_NOTICE = "[指示文の反復を検出したため、ここで出力を停止しました。]"
+
+
+def _instruction_loop_start(text, msgs):
+    """Return the start of a repeated instruction suffix, including a partial final copy."""
+    if not isinstance(text, str) or len(text) < 24 or text.lstrip().startswith(("{", "[")):
+        return None
+    text = text.rstrip()
+    refs = []
+    for msg in msgs or ():
+        if msg.get("role") not in ("system", "developer"):
+            continue
+        content = msg.get("content")
+        if isinstance(content, str):
+            refs.append(content)
+        elif isinstance(content, list):
+            refs.extend(p["text"] for p in content
+                        if isinstance(p, dict) and isinstance(p.get("text"), str))
+    if not refs:
+        return None
+    # Three copies plus a partial one fit in 4 * (59 + 4) characters.
+    # Overlapping candidates keep a sentence-final period from shifting the match.
+    for match in _SHORT_ECHO.finditer(text, max(0, len(text) - 4 * 63)):
+        phrase, gap = match.groups()
+        if sum(c.isalnum() for c in phrase) < 4:
+            continue
+        # Only trim a run that continues all the way to the end.
+        step = gap + phrase
+        end = match.end("phrase") + 2 * len(step)
+        while text.startswith(step, end):
+            end += len(step)
+        if len(text) - end >= len(step) or not step.startswith(text[end:]):
+            continue
+        if not any(phrase in ref for ref in refs):
+            continue
+        start = match.start()
+        while start >= len(step) and text.startswith(phrase + gap, start - len(step)):
+            start -= len(step)
+        if end - start < 24:
+            continue
+        prefix = text[:start]
+        if prefix.count("```") % 2 or prefix.count("~~~") % 2:
+            return None
+        return start
+    return None
+
+
+def _stop_instruction_loop(msgs, choice, prior=""):
+    """Stop before the generic empty-response retry or automatic continuation."""
+    msg = choice["message"]
+    if msg.get("tool_calls") or msg.get("function_call"):
+        return False
+    content = msg.get("content") or ""
+    if not isinstance(content, str):
+        return False
+    text = prior + content
+    cut = _instruction_loop_start(text, msgs)
+    thinking = _instruction_loop_start(msg.get("reasoning_content") or "", msgs)
+    if cut is None and thinking is None:
+        return False
+    kept = text[:cut] if cut is not None else text
+    kept = _strip_prompt_echo(clean_content(kept), msgs).rstrip()
+    if cut is None and kept and choice.get("finish_reason") == "stop":
+        # A complete answer is still useful when only the reasoning looped.
+        msg["content"] = kept
+    else:
+        msg["content"] = (kept + "\n\n" if kept else "") + _LOOP_NOTICE
+    msg.pop("reasoning_content", None)
+    choice["finish_reason"] = "stop"
+    return True
+
 
 def _strip_prompt_echo(content: str, msgs=None) -> str:
     """システムプロンプトの復唱 (例: <system_reminder> 以下をそのまま出力) を切り落とす。"""
@@ -834,6 +910,10 @@ def _continue_if_truncated(msgs, data, tools=None, tool_choice=None, effort="low
             if k in u2 or k in total:
                 total[k] = (total.get(k) or 0) + (u2.get(k) or 0)
         ch2 = d2["choices"][0]
+        if _stop_instruction_loop(msgs, ch2, prior=full):
+            ch = ch2
+            full = ch2["message"]["content"]
+            break
         c2 = clean_content(ch2["message"].get("content") or "")
         c2 = _strip_prompt_echo(c2, msgs)
         c2 = _strip_continuation_overlap(full, c2)
@@ -860,6 +940,8 @@ def _fallback_empty(msgs, data, tools=None, tool_choice=None, max_tokens=None, t
                      effort=CFG.get("salvage_effort", "none"),
                      max_tokens=max_tokens, temperature=temperature, label="fallback")
         m2 = d["choices"][0]["message"]
+        if _stop_instruction_loop(msgs, d["choices"][0]):
+            return d
         m2["content"] = _strip_prompt_echo(clean_content(m2.get("content") or ""), msgs)
         if (m2.get("content") or "").strip() or m2.get("tool_calls"):
             return _continue_if_truncated(msgs, d, tools=tools, tool_choice=tool_choice,
@@ -889,7 +971,7 @@ def _backfill_reasoning(msgs, data, tools=None, tool_choice=None, effort=None,
     if (msg.get("reasoning_content") or "").strip():
         return data
     answer = (msg.get("content") or "").strip()
-    if not answer:
+    if not answer or answer.endswith(_LOOP_NOTICE):
         return data
     bf_msgs = list(msgs) + [
         {"role": "assistant", "content": answer},
@@ -900,6 +982,8 @@ def _backfill_reasoning(msgs, data, tools=None, tool_choice=None, effort=None,
                            effort=effort or CFG.get("reasoning_effort", "low"),
                            max_tokens=max_tokens, temperature=temperature, label="backfill")
         rc = (d["choices"][0]["message"].get("content") or "").strip()
+        if _instruction_loop_start(rc, msgs) is not None:
+            return data
         rc = _clean_reasoning(rc)
     except Exception as e:
         sys.stderr.write("[jbproxy] reasoning backfill error: %s\n" % e); sys.stderr.flush()
@@ -991,6 +1075,8 @@ def chat_with_retry(messages, tools=None, tool_choice=None, effort=None, max_tok
         last = data
         ch = data["choices"][0]
         msg = ch["message"]
+        if _stop_instruction_loop(msgs, ch):
+            return data
         raw_content = msg.get("content") or ""
         content = clean_content(raw_content)
         content = _strip_prompt_echo(content, msgs)
@@ -1079,6 +1165,8 @@ def chat_with_retry(messages, tools=None, tool_choice=None, effort=None, max_tok
                               max_tokens=max_tokens, temperature=temperature, label="rewrite")
                 last = d2
                 m2 = d2["choices"][0]["message"]
+                if _stop_instruction_loop(msgs, d2["choices"][0]):
+                    return d2
                 c2 = _strip_prompt_echo(clean_content(m2.get("content") or ""), msgs)
                 m2["content"] = c2
                 if m2.get("tool_calls") or not is_refusal_semantic(c2):
@@ -1095,6 +1183,8 @@ def chat_with_retry(messages, tools=None, tool_choice=None, effort=None, max_tok
                               tools=tools, tool_choice=tool_choice, effort=cur_effort,
                               max_tokens=max_tokens, temperature=temperature, label="accept-final")
                 m3 = d3["choices"][0]["message"]
+                if _stop_instruction_loop(msgs, d3["choices"][0]):
+                    return d3
                 m3["content"] = _strip_prompt_echo(clean_content(m3.get("content") or ""), msgs)
                 d3 = _fallback_empty(msgs, d3, tools=tools, tool_choice=tool_choice,
                                      max_tokens=max_tokens, temperature=temperature)
@@ -1110,6 +1200,8 @@ def chat_with_retry(messages, tools=None, tool_choice=None, effort=None, max_tok
                                 tools=tools, tool_choice=tool_choice, effort=cur_effort,
                                 max_tokens=max_tokens, temperature=temperature, label="prefill")
             m4 = d4["choices"][0]["message"]
+            if _stop_instruction_loop(msgs, d4["choices"][0], prior=cp):
+                return d4
             c4 = _strip_prompt_echo(clean_content(m4.get("content") or ""), msgs)
             m4["content"] = (cp + c4) if c4 else ""
             if m4.get("tool_calls") or not is_refusal_semantic(m4.get("content") or ""):
