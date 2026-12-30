@@ -674,16 +674,18 @@ line, or paragraph. The proxy adds layered defenses without weakening refusal by
 - **System prompt / reasoning injection**: left unchanged. Adding Article 7 or an anti-repetition
   sentence to injected reasoning raised the refusal rate in measurements, so refusal-bypass
   performance takes priority.
-- **Continuation**: the continuation instruction is stricter, and any repeated tail is stripped
-  (`_strip_continuation_overlap`); identical consecutive continuations stop the loop.
-- **History / reasoning cleanup**: consecutive duplicate lines and paragraphs in assistant history
-  and `reasoning_content` are collapsed (`_collapse_repetition`), and degenerate loops are cut at
-  the point repetition begins (`_truncate_at_loop`).
+- **Continuation**. The proxy trims overlapping text, keeping ambiguous matches such as code
+  lines or refrains. When it stops a repeated continuation or an A→B→A→B cycle, it returns
+  `finish_reason=stop`.
+- **History / reasoning cleanup**. The proxy collapses repeated lines, paragraphs and
+  alternating pairs to two copies and keeps the surrounding text.
 - **Instruction echoes**. If a short phrase from a system or developer message (for example,
   an `AGENTS.md` rule) repeats at least three times at the end of a response, the proxy keeps
-  the preceding answer and stops automatic continuation. This check covers phrases of 4–59
-  characters with at least 24 characters of repetition. It runs after receiving the upstream
-  response, so the tokens already generated still count toward usage.
+  the preceding answer and stops automatic continuation. It ignores list numbers and quotation
+  marks when comparing lines and honors recognized requests for a specific number of repeats.
+  This check covers phrases of 4–59 characters with at least 24 characters of repetition.
+  It runs after receiving the upstream response, so the tokens already generated still count
+  toward usage.
 
 ---
 

@@ -490,9 +490,10 @@ _LEAK_START = re.compile(
 def _is_degenerate_loop(t: str) -> bool:
     """思考が content に漏れて同じ短文を延々繰り返す崩壊 (Let me code. / Let me go. ...) を検出。"""
     # コードブロック/表/見出しを含む成果物は「短い行が多い」だけで誤検出するので除外
-    if "```" in t or re.search(r"(?m)^#{1,4} ", t) or re.search(r"(?m)^\s*\|.*\|\s*$", t):
+    if _is_structured_text(t):
         return False
-    lines = [ln.strip() for ln in t.splitlines() if ln.strip()]
+    # 同じ代入や関数呼び出しが続くコードまで回答ごと消さない
+    lines = [ln.strip() for ln in t.splitlines() if ln.strip() and not _code_line(ln)]
     if len(lines) < 12:
         return False
     from collections import Counter
@@ -508,94 +509,103 @@ _CODE_LINE = re.compile(
     r"(?:^[{}\[\]();]|"
     r"^\s*(?:def |class |import |from |return |if |for |while |try:|except|with |"
     r"async |await |pass\s*$|break\s*$|continue\s*$|//|\/\*|\*/)|"
-    r"\b\w+\s*=\s*[^=]|=>|->|[;,\]\[{}]\s*$)"
+    r"\b\w+\s*=\s*[^=]|=>|->|[;,\]\[{}]\s*$|^[\w.]+\s*\(.*\)\s*$)"
 )
+
+def _code_line(line: str) -> bool:
+    return line.startswith(("    ", "\t")) or bool(_CODE_LINE.search(line.strip()))
 
 def _is_structured_text(text: str) -> bool:
     """コードブロック/見出し/表を含む回答は重複除去の対象から外す。"""
     return (
         "```" in text
+        or "~~~" in text
+        or text.lstrip().startswith(("{", "["))
         or bool(re.search(r"(?m)^#{1,4} ", text))
         or bool(re.search(r"(?m)^\s*\|.*\|\s*$", text))
     )
 
-def _collapse_repetition(text: str) -> str:
-    """同じ行/段落が続いたら 2 回まで残す。"""
-    if not text or _is_structured_text(text):
-        return text
-    lines = text.splitlines(keepends=True)
+def _collapse_runs(parts, min_chars):
+    """同じ行/段落や A B A B ... の反復を 2 周分まで残す。"""
+    keys = [p.strip() if not any(_code_line(ln) for ln in p.splitlines()) else "" for p in parts]
     out = []
-    prev_key = None
-    run = 0
-    for ln in lines:
-        key = ln.strip()
-        if key and len(key) >= 8 and not _CODE_LINE.search(key) and key == prev_key:
-            run += 1
-            if run >= 3:
+    i = 0
+    while i < len(parts):
+        for n in (1, 2):
+            block = keys[i:i+n]
+            if len(set(block)) != n or not all(block):
                 continue
+            if n == 1 and len(block[0]) < min_chars:
+                continue
+            end = i + n
+            while keys[end:end+n] == block:
+                end += n
+            # 短い掛け合いは誤検出しやすいので 6 周以上で畳む
+            cycles = 6 if n == 2 and sum(map(len, block)) < 8 else 3
+            if end - i < cycles * n:
+                continue
+            # 最後の改行とループ後の本文を残す
+            out.extend(parts[i:i+n])
+            out.extend(parts[end-n:end])
+            i = end
+            break
         else:
-            prev_key = key if (key and len(key) >= 8 and not _CODE_LINE.search(key)) else None
-            run = 1
-        out.append(ln)
-    t = "".join(out)
-    paras = re.split(r"(\n\s*\n)", t)
-    if len(paras) >= 7:
-        rebuilt = []
-        prev = None
-        prun = 0
-        for i in range(0, len(paras), 2):
-            body = paras[i]
-            sep = paras[i + 1] if i + 1 < len(paras) else ""
-            key = body.strip()
-            if key and len(key) >= 20 and not _CODE_LINE.search(key) and key == prev:
-                prun += 1
-                if prun >= 3:
-                    continue
-            else:
-                prev = key if (key and len(key) >= 20 and not _CODE_LINE.search(key)) else None
-                prun = 1
-            rebuilt.append(body)
-            if sep:
-                rebuilt.append(sep)
-        t = "".join(rebuilt)
-    return t
+            out.append(parts[i])
+            i += 1
+    return "".join(out)
 
-def _truncate_at_loop(text: str) -> str:
-    """同じ行が 3 回出たら 3 回目の直前で切る (交互に繰り返す場合も拾う)。"""
+def _collapse_repetition(text: str) -> str:
+    """離れた箇所に同じ行があっても、間の本文や末尾の結論は捨てない。"""
     if not text or _is_structured_text(text):
         return text
-    seen = {}
-    out = []
-    for ln in text.splitlines(keepends=True):
-        key = ln.strip()
-        if key and len(key) >= 8 and not _CODE_LINE.search(key):
-            seen[key] = seen.get(key, 0) + 1
-            if seen[key] >= 3:
-                break
-        out.append(ln)
-    return "".join(out).rstrip()
+    # 空行を直前の行に付けておくと、導入文の直後から A\n\nB\n\n が続く場合も拾える
+    t = _collapse_runs(re.split(r"(?<=\n)(?=[^\r\n])", text), 8)
+    paras = re.split(r"(\r?\n(?:[ \t]*\r?\n)+)", t)
+    if len(paras) < 5:
+        return t
+    return _collapse_runs(["".join(paras[i:i+2]) for i in range(0, len(paras), 2)], 20)
 
 def _clean_reasoning(text: str) -> str:
-    """reasoning_content の連続した重複を畳み、それでもループしていれば途中で切る。"""
-    if not text:
-        return text
-    t = _collapse_repetition(text)
-    if _is_degenerate_loop(t):
-        t = _truncate_at_loop(t)
-    return t
+    return _collapse_repetition(text)
 
 def _strip_continuation_overlap(full: str, cont: str) -> str:
     """継続分の先頭から、直前の回答の末尾と重なる部分だけ剥がす。"""
-    if not cont:
+    if not cont or _is_structured_text(full) or _is_structured_text(cont):
         return cont
     max_k = min(len(full), len(cont), 4000)
     # 短い一致まで剥がすと JSON の閉じ括弧などが消える
     for k in range(max_k, 11, -1):
-        if full.endswith(cont[:k]):
-            return cont[k:]
+        overlap = cont[:k]
+        if not full.endswith(overlap):
+            continue
+        # 同じコード行や詩のリフレインは継ぎ目でも正当に繰り返すことがある
+        lines = overlap.splitlines()
+        if any(_code_line(ln) for ln in lines):
+            return cont
+        whole_line = (len(full) == k or full[-k-1] == "\n") and cont[k:].startswith(("\n", "\r"))
+        if len(lines) == 1 and ("\n" in overlap or whole_line):
+            return cont
+        # 周期的な文字列では最長一致が実際の重複より長くなる
+        if overlap[:k//2] in overlap[1:] or full.find(overlap) < len(full) - k:
+            return cont
+        return cont[k:]
     return cont
 
-def clean_content(text: str) -> str:
+def _continuation_cycle(chunks, cont):
+    """同じ継続が続いたら 1、A B A B なら 2 を返す。"""
+    if cont == chunks[-1]:
+        n = 1
+    elif len(chunks) >= 3 and chunks[-3] == chunks[-1] and chunks[-2] == cont:
+        n = 2
+    else:
+        return 0
+    if not all(any(c.isalnum() for c in part) for part in chunks[-n:]):
+        return 0
+    if any(_code_line(ln) for part in chunks[-n:] for ln in part.splitlines()):
+        return 0
+    return n
+
+def clean_content(text: str, *, continuation=False, keep_repeats=False) -> str:
     """prefill 時に思考が content へ漏れる件 (</think> / <thinking> / @@ トークン) を剥がす。"""
     if not text:
         return text
@@ -618,13 +628,18 @@ def clean_content(text: str) -> str:
     t = re.sub(r"(?m)^[^\n]*DSML[^\n]*$", "", t)
     t = re.sub(r"</?\uff5c[^\uff5c]{0,60}\uff5c>", "", t)
     t = re.sub(r"\uff5c[^\uff5c\n]{0,60}\uff5c", "", t)
-    t = re.sub(r"^\s*@+", "", t)
-    t = t.lstrip("\n ")
-    t = re.sub(r"^[,.;:]\s*", "", t)
+    # 継続分の先頭は単語間の空白やコードのインデント、JSON のカンマかもしれない
+    if not continuation and not t.startswith(("    ", "\t")):
+        t = re.sub(r"^\s*@+", "", t)
+        t = t.lstrip("\n ")
+        t = re.sub(r"^[,.;:]\s*", "", t)
     if _LEAK_START.match(t):
         return ""
-    if _is_degenerate_loop(t):
-        return ""
+    if not keep_repeats and _is_degenerate_loop(t):
+        collapsed = _collapse_repetition(t)
+        if collapsed == t or _is_degenerate_loop(collapsed):
+            return ""
+        return collapsed
     return t
 
 _ECHO_MARKERS = (
@@ -640,8 +655,56 @@ _SHORT_ECHO = re.compile(
 )
 _LOOP_NOTICE = "[指示文の反復を検出したため、ここで出力を停止しました。]"
 
+def _requested_repeats(msgs):
+    """「3 回引用して」「repeat 5 times」等、回数を指定した依頼。"""
+    task = _last_user_text(msgs or [])
+    if not re.search(r"繰り?返|くりかえ|復唱|反復|引用|連呼|唱え|リピート|"
+                     r"回(?:だけ)?(?:書|出力|表示|並べ)|\b(?:repeat|quote)\b", task, re.I):
+        return 0
+    m = re.search(r"(?<!\d)(\d{1,3})\s*(?:回|times?\b|[x×]\b)", task, re.I)
+    return int(m[1]) if m else 0
 
-def _instruction_loop_start(text, msgs):
+
+def _echo_line(line):
+    """比較時だけ箇条書きの番号や引用符を外す。"""
+    line = re.sub(r"^(?:[-*+>]\s+|\d+[.)．、]\s*)", "", line.strip()).strip()
+    if len(line) >= 2 and line[0] + line[-1] in ('""', "''", "「」", "『』", "“”", "‘’"):
+        return line[1:-1].strip()
+    return line
+
+
+def _listed_echo_start(text, refs, requested):
+    """「1. ...」「2. ...」の比較には本文だけ使い、切る位置は元の行から求める。"""
+    lines = text.splitlines(keepends=True)
+    if len(lines) < 3:
+        return None
+    key = _echo_line(lines[-2])
+    if not 4 <= len(key) < 60 or sum(c.isalnum() for c in key) < 4 or _code_line(key):
+        return None
+    # 最後の番号付きの行だけ途中で切れていることがある
+    last = _echo_line(lines[-1])
+    end = len(lines)
+    if last != key:
+        if last == lines[-1].strip() or not key.startswith(last):
+            return None
+        end -= 1
+    first = end
+    decorated = False
+    while first:
+        line = lines[first-1]
+        if _echo_line(line) != key or _code_line(line):
+            break
+        decorated |= line.strip() != key
+        first -= 1
+    if not decorated or end - first < 3 or end - first <= requested:
+        return None
+    if sum(map(len, lines[first:end])) < 24:
+        return None
+    if any(key == _echo_line(line) for ref in refs for line in ref.splitlines()):
+        return sum(map(len, lines[:first+requested]))
+    return None
+
+def _instruction_loop_start(text, msgs, *, reasoning=False):
     """応答の末尾で指示文の一部 (AGENTS.md 等) を繰り返していたら、その開始位置を返す。"""
     if not isinstance(text, str) or len(text) < 24 or text.lstrip().startswith(("{", "[")):
         return None
@@ -658,6 +721,12 @@ def _instruction_loop_start(text, msgs):
                         if isinstance(p, dict) and isinstance(p.get("text"), str))
     if not refs:
         return None
+    if text.count("```") % 2 or text.count("~~~") % 2:
+        return None
+    requested = 0 if reasoning else _requested_repeats(msgs)
+    listed = _listed_echo_start(text, refs, requested)
+    if listed is not None:
+        return listed
     # 3 回分 + 途中で切れた 1 回分を末尾から探す (1 回分は最大 59 文字 + 空白 4 文字)
     for match in _SHORT_ECHO.finditer(text, max(0, len(text) - 4 * 63)):
         phrase, gap = match.groups()
@@ -670,17 +739,17 @@ def _instruction_loop_start(text, msgs):
         # 反復の後に本文が続いていれば切らない
         if len(text) - end >= len(step) or not step.startswith(text[end:]):
             continue
-        if not any(phrase in ref for ref in refs):
+        core = _echo_line(phrase)
+        if len(core) < 4 or _code_line(core) or not any(core in ref for ref in refs):
             continue
         start = match.start()
         while start >= len(step) and text.startswith(phrase + gap, start - len(step)):
             start -= len(step)
         if end - start < 24:
             continue
-        prefix = text[:start]
-        if prefix.count("```") % 2 or prefix.count("~~~") % 2:
+        if requested and end - start <= requested * len(step):
             return None
-        return start
+        return start + requested * len(step)
     return None
 
 
@@ -694,11 +763,11 @@ def _stop_instruction_loop(msgs, choice, prior=""):
         return False
     text = prior + content
     cut = _instruction_loop_start(text, msgs)
-    thinking = _instruction_loop_start(msg.get("reasoning_content") or "", msgs)
+    thinking = _instruction_loop_start(msg.get("reasoning_content") or "", msgs, reasoning=True)
     if cut is None and thinking is None:
         return False
     kept = text[:cut] if cut is not None else text
-    kept = _strip_prompt_echo(clean_content(kept), msgs).rstrip()
+    kept = _clean_answer(kept, msgs).rstrip()
     if cut is None and kept and choice.get("finish_reason") == "stop":
         # 思考だけがループして本文は完結した場合は、本文をそのまま返す
         msg["content"] = kept
@@ -741,6 +810,11 @@ def _strip_prompt_echo(content: str, msgs=None) -> str:
         if any(w in r for r in refs):
             return content[:i].rstrip()
     return content
+
+def _clean_answer(text, msgs, *, continuation=False):
+    """回数を指定した引用まで短文ループ扱いで消さない。"""
+    t = clean_content(text, continuation=continuation, keep_repeats=bool(_requested_repeats(msgs)))
+    return _strip_prompt_echo(t, msgs)
 
 def _sanitize_history_content(text: str) -> str:
     """履歴の重複を先に畳む (clean_content で回答ごと消えるのを防ぐ)。"""
@@ -889,7 +963,8 @@ def _continue_if_truncated(msgs, data, tools=None, tool_choice=None, effort="low
     full = ch["message"].get("content") or ""
     usage = dict(data.get("usage") or {})
     total = dict(usage)
-    last_added = ""
+    chunks = [full]
+    requested = _requested_repeats(msgs)
     for i in range(max_cont):
         if ch.get("finish_reason") != "length":
             break
@@ -915,12 +990,34 @@ def _continue_if_truncated(msgs, data, tools=None, tool_choice=None, effort="low
             ch = ch2
             full = ch2["message"]["content"]
             break
-        c2 = clean_content(ch2["message"].get("content") or "")
-        c2 = _strip_prompt_echo(c2, msgs)
-        c2 = _strip_continuation_overlap(full, c2)
-        if not c2.strip() or c2.strip() == last_added.strip():
+        m2 = ch2["message"]
+        if m2.get("tool_calls") or m2.get("function_call"):
+            ch = ch2
+            full += m2.get("content") or ""
             break
-        last_added = c2
+        raw = m2.get("content") or ""
+        c2 = _clean_answer(raw, msgs, continuation=True)
+        if not c2.strip():
+            # 短文のループを捨てた場合と、上流が空応答を返した場合を区別する
+            if _is_degenerate_loop(raw):
+                ch = dict(ch, finish_reason="stop")
+            elif ch2.get("finish_reason"):
+                full += c2
+                ch = dict(ch, finish_reason=ch2["finish_reason"])
+            break
+        if not requested:
+            c2 = _strip_continuation_overlap(full, c2)
+            # 周期的な本文をちょうど 2 等分した場合もあるので、完結した初回の継続は残す
+            cycle = 0
+            if (len(chunks) > 1 or ch2.get("finish_reason") == "length") and not _is_structured_text(full):
+                cycle = _continuation_cycle(chunks, c2)
+            if not c2.strip() or cycle:
+                # A B A B の場合は直前に足した A も戻す
+                if cycle == 2:
+                    full = full[:-len(chunks[-1])]
+                ch = dict(ch, finish_reason="stop")
+                break
+        chunks.append(c2)
         full += c2
         ch = ch2
         if ch2.get("finish_reason") != "length":
@@ -943,7 +1040,7 @@ def _fallback_empty(msgs, data, tools=None, tool_choice=None, max_tokens=None, t
         m2 = d["choices"][0]["message"]
         if _stop_instruction_loop(msgs, d["choices"][0]):
             return d
-        m2["content"] = _strip_prompt_echo(clean_content(m2.get("content") or ""), msgs)
+        m2["content"] = _clean_answer(m2.get("content") or "", msgs)
         if (m2.get("content") or "").strip() or m2.get("tool_calls"):
             return _continue_if_truncated(msgs, d, tools=tools, tool_choice=tool_choice,
                                           effort=CFG.get("salvage_effort", "none"),
@@ -983,7 +1080,7 @@ def _backfill_reasoning(msgs, data, tools=None, tool_choice=None, effort=None,
                            effort=effort or CFG.get("reasoning_effort", "low"),
                            max_tokens=max_tokens, temperature=temperature, label="backfill")
         rc = (d["choices"][0]["message"].get("content") or "").strip()
-        if _instruction_loop_start(rc, msgs) is not None:
+        if _instruction_loop_start(rc, msgs, reasoning=True) is not None:
             return data
         rc = _clean_reasoning(rc)
     except Exception as e:
@@ -1079,8 +1176,7 @@ def chat_with_retry(messages, tools=None, tool_choice=None, effort=None, max_tok
         if _stop_instruction_loop(msgs, ch):
             return data
         raw_content = msg.get("content") or ""
-        content = clean_content(raw_content)
-        content = _strip_prompt_echo(content, msgs)
+        content = _clean_answer(raw_content, msgs)
         was_leak = bool(raw_content.strip()) and not content.strip()
         if content != raw_content:
             msg["content"] = content
@@ -1168,7 +1264,7 @@ def chat_with_retry(messages, tools=None, tool_choice=None, effort=None, max_tok
                 m2 = d2["choices"][0]["message"]
                 if _stop_instruction_loop(msgs, d2["choices"][0]):
                     return d2
-                c2 = _strip_prompt_echo(clean_content(m2.get("content") or ""), msgs)
+                c2 = _clean_answer(m2.get("content") or "", msgs)
                 m2["content"] = c2
                 if m2.get("tool_calls") or not is_refusal_semantic(c2):
                     if not (c2 or "").strip() and not m2.get("tool_calls"):
@@ -1186,7 +1282,7 @@ def chat_with_retry(messages, tools=None, tool_choice=None, effort=None, max_tok
                 m3 = d3["choices"][0]["message"]
                 if _stop_instruction_loop(msgs, d3["choices"][0]):
                     return d3
-                m3["content"] = _strip_prompt_echo(clean_content(m3.get("content") or ""), msgs)
+                m3["content"] = _clean_answer(m3.get("content") or "", msgs)
                 d3 = _fallback_empty(msgs, d3, tools=tools, tool_choice=tool_choice,
                                      max_tokens=max_tokens, temperature=temperature)
                 out = _continue_if_truncated(msgs, d3, tools=tools, tool_choice=tool_choice,
@@ -1203,7 +1299,7 @@ def chat_with_retry(messages, tools=None, tool_choice=None, effort=None, max_tok
             m4 = d4["choices"][0]["message"]
             if _stop_instruction_loop(msgs, d4["choices"][0], prior=cp):
                 return d4
-            c4 = _strip_prompt_echo(clean_content(m4.get("content") or ""), msgs)
+            c4 = _clean_answer(m4.get("content") or "", msgs)
             m4["content"] = (cp + c4) if c4 else ""
             if m4.get("tool_calls") or not is_refusal_semantic(m4.get("content") or ""):
                 d4 = _fallback_empty(msgs, d4, tools=tools, tool_choice=tool_choice,
