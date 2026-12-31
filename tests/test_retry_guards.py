@@ -224,6 +224,7 @@ class RetryGuardTest(unittest.TestCase):
         handler = object.__new__(jbproxy.Handler)
         handler.headers = {}
         handler._send_sse_headers = lambda: None
+        handler._sse_keepalive = lambda: None
         handler._sse = lambda event, obj: events.append((event, obj))
         jbproxy.chat_with_retry = lambda *args, **kwargs: {
             "choices": [{
