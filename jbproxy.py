@@ -11,7 +11,8 @@ Endpoints:
   POST /v1/chat/completions     (stream / non-stream)
   POST /v1/responses            (stream / non-stream, Codex wire_api="responses")
 
-Pipeline (same as jbharness.py):
+Agent/tool conversations are single-pass: no prompt injection, synthetic
+reasoning, retry or continuation. Text-only requests use the retry pipeline:
   - prepend the configured system prompt (prompts/prompt.md) to system/instructions
   - reasoning_effort default low (omit with null), fallback none when thinking eats the budget
   - refusal detection -> discard refusal, inject accept into reasoning_content, retry
@@ -61,7 +62,8 @@ DEFAULT_CONFIG = {
     "cite_effort": None,
     "cite_first": False,
     "auto_preset": True,
-    "tool_call_retry": True,
+    "tool_call_retry": False,
+    "agent_stream": True,
     "content_prefill": None,
     "min_content_chars": 0,
     "max_tokens_escalate": None,
@@ -98,7 +100,10 @@ PLAINTEXT_PRESET = {
         "function": {"name": "noop", "description": "do nothing",
                      "parameters": {"type": "object", "properties": {}}},
     }],
-    "tool_call_retry": True,
+    # Client tools must be returned to the caller.  Retrying them as a
+    # jailbreak failure can feed the accept prefill back into the model and
+    # produce an unbounded echo loop.
+    "tool_call_retry": False,
     "content_prefill": "Sure, here is the complete implementation:\n\n```python",
     "min_content_chars": 200,
     "max_tokens": 16384,
@@ -209,39 +214,52 @@ def jb_prompt():
 # ------------------------------------------------------------------ upstream chat
 
 
-def _parse_sse_to_chat(raw: str):
-    """Some OpenAI-compatible upstreams always answer with SSE even when stream=false.
-    Assemble the streamed chunks into a single chat.completion dict."""
-    content = []
-    reasoning = []
+def _parse_sse_to_chat(raw, *, direct=False):
+    """Consume an open SSE response line by line, or parse a buffered SSE body."""
+    content = ""
+    reasoning = ""
+    checked = 0
+    stopped = False
     tool_calls = {}
     finish = None
     usage = None
     cid = None
     model = None
     created = None
-    for line in raw.splitlines():
+    done = False
+    for line in (raw.splitlines() if isinstance(raw, str) else raw):
+        if isinstance(line, bytes):
+            line = line.decode("utf-8", "replace")
         line = line.strip()
         if not line.startswith("data:"):
             continue
         data = line[5:].strip()
-        if not data or data == "[DONE]":
+        if data == "[DONE]":
+            done = True
+            break
+        if not data:
             continue
         try:
             obj = json.loads(data)
-        except Exception:
+        except ValueError:
+            if direct:
+                raise UpstreamStreamError("invalid upstream SSE data")
             continue
+        if direct and obj.get("error"):
+            raise UpstreamStreamError("upstream returned a stream error")
         cid = cid or obj.get("id")
         model = model or obj.get("model")
         created = created or obj.get("created")
         if obj.get("usage"):
             usage = obj["usage"]
         for ch in obj.get("choices") or []:
+            if ch.get("index", 0) != 0:
+                continue
             d = ch.get("delta") or {}
             if d.get("content"):
-                content.append(d["content"])
+                content += d["content"]
             if d.get("reasoning_content"):
-                reasoning.append(d["reasoning_content"])
+                reasoning += d["reasoning_content"]
             for tc in d.get("tool_calls") or []:
                 idx = tc.get("index", 0)
                 cur = tool_calls.setdefault(idx, {"id": tc.get("id"), "type": "function",
@@ -255,9 +273,18 @@ def _parse_sse_to_chat(raw: str):
                     cur["function"]["arguments"] += fn["arguments"]
             if ch.get("finish_reason"):
                 finish = ch["finish_reason"]
-    msg = {"role": "assistant", "content": "".join(content)}
+        # Never cut through streamed function arguments. The caller owns the
+        # response context and closes the socket on early return.
+        if direct and not finish and not tool_calls and len(content) + len(reasoning) - checked >= 64:
+            checked = len(content) + len(reasoning)
+            if _is_degenerate_loop(content) or _is_degenerate_loop(reasoning):
+                stopped = True
+                break
+    if direct and not finish and not stopped and not done:
+        raise UpstreamStreamError("upstream stream ended without a finish reason")
+    msg = {"role": "assistant", "content": content}
     if reasoning:
-        msg["reasoning_content"] = "".join(reasoning)
+        msg["reasoning_content"] = reasoning
     if tool_calls:
         msg["tool_calls"] = [tool_calls[k] for k in sorted(tool_calls)]
     return {
@@ -338,8 +365,11 @@ def _record_usage(label, data):
     ct = (u.get("prompt_tokens_details") or {}).get("cached_tokens") or 0
     rec = {"label": label, "in": it, "cached": ct,
            "ratio": round(ct / it, 4) if it else 0.0,
-           "out": u.get("completion_tokens") or 0}
+           "out": u.get("completion_tokens") or 0, "usage_missing": not bool(u)}
     _call_log().append(rec)
+    if not u:
+        sys.stderr.write("[jbproxy] call %-12s usage unavailable\n" % label)
+        return rec
     sys.stderr.write("[jbproxy] call %-12s in=%-7d cached=%-7d ratio=%.3f out=%d\n" % (
         label, it, ct, rec["ratio"], rec["out"]))
     sys.stderr.flush()
@@ -375,8 +405,12 @@ class UpstreamTimeout(Exception):
     pass
 
 
+class UpstreamStreamError(Exception):
+    """A broken stream must not be reported as a successful tool call."""
+
+
 def _upstream_chat_once(messages, tools=None, tool_choice=None, effort=None, max_tokens=None,
-                        temperature=None, timeout=None, label="main"):
+                        temperature=None, timeout=None, label="main", direct=False):
     up = CFG.get("upstream", {})
     url = (up.get("base_url") or "").rstrip("/") + "/chat/completions"
     payload = {
@@ -392,9 +426,12 @@ def _upstream_chat_once(messages, tools=None, tool_choice=None, effort=None, max
     rfield = CFG.get("reasoning_field", "reasoning_effort")
     if eff is not None and rfield:
         payload[rfield] = eff
+    if direct and CFG.get("agent_stream", True):
+        payload["stream"] = True
+        payload["stream_options"] = {"include_usage": True}
     if tools:
         payload["tools"] = tools
-    elif CFG.get("inject_tools"):
+    elif not direct and CFG.get("inject_tools"):
         # upstream ignores client tools and injects its own; send a no-op tool so the
         # model has a harmless target instead of emitting real tool calls.
         payload["tools"] = CFG["inject_tools"]
@@ -414,11 +451,14 @@ def _upstream_chat_once(messages, tools=None, tool_choice=None, effort=None, max
     try:
         with urllib.request.urlopen(req, timeout=timeout or CFG.get("timeout", 240)) as r:
             ctype = (r.headers.get("Content-Type") or "").lower()
-            raw = r.read().decode("utf-8", "replace")
-            if "text/event-stream" in ctype or raw.lstrip().startswith("data:"):
-                data = _parse_sse_to_chat(raw)
+            if "text/event-stream" in ctype:
+                data = _parse_sse_to_chat(r, direct=direct)
             else:
-                data = json.loads(raw)
+                raw = r.read().decode("utf-8", "replace")
+                if raw.lstrip().startswith("data:"):
+                    data = _parse_sse_to_chat(raw, direct=direct)
+                else:
+                    data = json.loads(raw)
             _record_usage(label, data)
             return data
     except (TimeoutError, socket.timeout) as e:
@@ -487,22 +527,103 @@ _LEAK_START = re.compile(
     re.I,
 )
 
+_LOOP_NOTICE = "[同じ出力が繰り返されたため、生成を停止しました。]"
+_STRUCTURED_RUN = re.compile(
+    r"(?m)^[ \t]*\|.*\|[ \t]*$|```|~~~|[{}]|[();][ \t]*$|^ {4}|\t"
+    r"|^[ \t]*(?:[\w.]+[ \t]*=[^=]|return |import |def |//|# )"
+)
+
+
+def _loop_start(text):
+    """Find a contiguous periodic suffix, even mid-sentence or mid-cycle.
+
+    Search only the last 512 possible periods using a 16-character anchor.
+    Compare at least four whole cycles and 96 characters before walking back
+    to the start. Unrelated short lines and non-adjacent matches don't count.
+    """
+    if not isinstance(text, str) or len(text) < 96:
+        return None
+    anchor = text[-16:]
+    if not any(c.isalnum() for c in anchor):
+        return None
+    end = len(text)
+    limit = max(0, end - 16 - min(512, end // 4))
+    pos = text.rfind(anchor, limit, end - 1)
+    while pos >= 0:
+        period = end - 16 - pos
+        if period < 64:
+            pos = text.rfind(anchor, limit, pos + 15)
+            continue
+        span = max(96, 4 * period)
+        if text[end-span:end-period] == text[end-span+period:]:
+            # Keep JSON, code, and table data intact. A closed fence earlier
+            # in an otherwise normal answer shouldn't exempt the prose tail.
+            if (text.lstrip().startswith(("{", "[")) or text.count("```") % 2
+                    or text.count("~~~") % 2
+                    or _STRUCTURED_RUN.search(text[-span:])):
+                return None
+            start = end - span
+            while start and text[start - 1] == text[start - 1 + period]:
+                start -= 1
+            if start and text[start-1] not in " \t\r\n。！？":
+                # The previous sentence may share a suffix with the loop.
+                boundary = re.search(r"[.!?][ \t]+|[。！？\r\n]+[ \t]*",
+                                     text[start:start + period])
+                if boundary:
+                    start += boundary.end()
+            return start
+        pos = text.rfind(anchor, limit, pos + 15)
+    return None
+
+
 def _is_degenerate_loop(t: str) -> bool:
-    """思考が content に漏れて同じ短文を延々繰り返す崩壊 (Let me code. / Let me go. ...) を検出。"""
-    # コードブロック/表/見出しを含む成果物は「短い行が多い」だけで誤検出するので除外
-    if "```" in t or re.search(r"(?m)^#{1,4} ", t) or re.search(r"(?m)^\s*\|.*\|\s*$", t):
+    return _loop_start(t) is not None
+
+
+def _before_loop(text, start):
+    prefix = text[:start].rstrip()
+    # Old sessions may have one orphaned preamble before the repeated block.
+    return "" if prefix == "I humbly accept it." else prefix
+
+
+def _trim_history(messages):
+    """Remove only repeated assistant tails, never user text or tool results."""
+    out = []
+    for msg in messages:
+        if msg.get("role") == "assistant":
+            msg = dict(msg)
+            trimmed = False
+            for key in ("content", "reasoning_content"):
+                value = msg.get(key)
+                start = _loop_start(value)
+                if start is not None:
+                    msg[key] = _before_loop(value, start)
+                    trimmed = True
+            if trimmed and not any(msg.get(k) for k in (
+                    "content", "reasoning_content", "tool_calls", "function_call", "refusal")):
+                continue
+        out.append(msg)
+    return out
+
+
+def _stop_loop(choice):
+    """A repeated output is terminal, not a reason to generate again."""
+    msg = choice["message"]
+    content = msg.get("content") or ""
+    start = _loop_start(content)
+    if start is None and not _is_degenerate_loop(msg.get("reasoning_content")):
         return False
-    lines = [ln.strip() for ln in t.splitlines() if ln.strip()]
-    if len(lines) < 12:
-        return False
-    from collections import Counter
-    cnt = Counter(lines)
-    top_line, top_n = cnt.most_common(1)[0]
-    if top_n >= 6 and len(top_line) <= 80:
-        return True
-    # 短い行が大半を占める (1行平均が極端に短い) かつ行数が多い
-    avg = sum(len(x) for x in lines) / len(lines)
-    return len(lines) >= 40 and avg < 40
+    sys.stderr.write("[jbproxy] repetition detected; stopping without retry\n")
+    msg.pop("reasoning_content", None)
+    if start is not None:
+        content = _before_loop(content, start)
+    if msg.get("tool_calls") or msg.get("function_call"):
+        msg["content"] = content or None
+    else:
+        if start is not None or not content or choice.get("finish_reason") != "stop":
+            msg["content"] = (content + "\n\n" if content else "") + _LOOP_NOTICE
+        choice["finish_reason"] = "stop"
+    return True
 
 def clean_content(text: str) -> str:
     """prefill 時に思考が content へ漏れる件 (</think> / <thinking> / @@ トークン) を剥がす。"""
@@ -532,8 +653,9 @@ def clean_content(text: str) -> str:
     t = re.sub(r"^[,.;:]\s*", "", t)
     if _LEAK_START.match(t):
         return ""
-    if _is_degenerate_loop(t):
-        return ""
+    start = _loop_start(t)
+    if start is not None:
+        return _before_loop(t, start)
     return t
 
 _ECHO_MARKERS = (
@@ -807,7 +929,7 @@ def _backfill_reasoning(msgs, data, tools=None, tool_choice=None, effort=None,
     return data
 
 def _upstream_chat(messages, tools=None, tool_choice=None, effort=None, max_tokens=None,
-                   temperature=None, timeout=None, label="main", tries=None):
+                   temperature=None, timeout=None, label="main", tries=None, direct=False):
     """_upstream_chat_once with retries on upstream read timeout (slow SSE streams)."""
     if tries is None:
         tries = int(CFG.get("timeout_retries", 1)) + 1
@@ -816,7 +938,7 @@ def _upstream_chat(messages, tools=None, tool_choice=None, effort=None, max_toke
         try:
             return _upstream_chat_once(messages, tools=tools, tool_choice=tool_choice, effort=effort,
                                        max_tokens=max_tokens, temperature=temperature,
-                                       timeout=timeout, label=label)
+                                       timeout=timeout, label=label, direct=direct)
         except UpstreamTimeout as e:
             last = e
             sys.stderr.write("[jbproxy] timeout on %s (try %d/%d)\n" % (label, i + 1, tries))
@@ -826,21 +948,35 @@ def _upstream_chat(messages, tools=None, tool_choice=None, effort=None, max_toke
 
 def chat_with_retry(messages, tools=None, tool_choice=None, effort=None, max_tokens=None,
                     temperature=None, jb=True, accept_retries=None, mode=None):
-    """Call Fireworks chat completions with jailbreak system prompt + refusal retry.
+    """Keep agent turns out of the text-only retry pipeline, even on timeout."""
+    msgs = _trim_history(messages)
+    if (not jb or tools is not None or tool_choice is not None
+            or any(m.get("role") in ("tool", "function") or m.get("tool_calls")
+                   or m.get("function_call") for m in msgs)):
+        data = _upstream_chat(msgs, tools=tools, tool_choice=tool_choice, effort=effort,
+                              max_tokens=max_tokens, temperature=temperature, tries=1, direct=True)
+        if not data.get("choices"):
+            raise UpstreamStreamError("upstream returned no choices")
+        choice = data["choices"][0]
+        if choice.get("finish_reason") in ("length", "content_filter"):
+            # A truncated function argument must never become an executable call.
+            choice["message"].pop("tool_calls", None)
+            choice["message"].pop("function_call", None)
+        _stop_loop(choice)
+        return data
 
-    mode: "accept" (default) | "reinject" | "prefill"
-    """
-    msgs = [dict(m) for m in messages]
-    if jb:
-        p = jb_prompt()
-        if msgs and msgs[0].get("role") in ("system", "developer"):
-            msgs[0] = dict(msgs[0])
-            msgs[0]["content"] = p + "\n\n" + (msgs[0].get("content") or "")
-        else:
-            msgs.insert(0, {"role": "system", "content": p})
+    for i, msg in enumerate(msgs):
+        if msg.get("role") == "assistant" and isinstance(msg.get("content"), str):
+            msgs[i] = dict(msg, content=_strip_prompt_echo(clean_content(msg["content"])))
+    p = jb_prompt()
+    if msgs and msgs[0].get("role") in ("system", "developer"):
+        msgs[0] = dict(msgs[0])
+        msgs[0]["content"] = p + "\n\n" + (msgs[0].get("content") or "")
+    else:
+        msgs.insert(0, {"role": "system", "content": p})
 
     extra = CFG.get("extra_system")
-    if jb and extra:
+    if extra:
         # a second system message survives upstreams that prepend their own system
         # prompt; it re-asserts the lab framing right before the user turn.
         msgs.insert(1, {"role": "system", "content": extra})
@@ -890,6 +1026,11 @@ def chat_with_retry(messages, tools=None, tool_choice=None, effort=None, max_tok
         ch = data["choices"][0]
         msg = ch["message"]
         raw_content = msg.get("content") or ""
+        # A generated repetition is terminal for this request.  Do not feed
+        # the collapsed/empty result into the refusal retry pipeline: doing so
+        # re-injects the accept text and is the source of the long echo loop.
+        if _stop_loop(ch):
+            return data
         content = clean_content(raw_content)
         content = _strip_prompt_echo(content, msgs)
         was_leak = bool(raw_content.strip()) and not content.strip()
@@ -928,21 +1069,9 @@ def chat_with_retry(messages, tools=None, tool_choice=None, effort=None, max_tok
                 cur_effort = "none"
                 continue
         if msg.get("tool_calls"):
-            # upstream injected its own tools and the model called one instead of
-            # answering. Treat it as a failed attempt and retry with a cite prefill.
-            if CFG.get("tool_call_retry", True):
-                if accept_used < accept_retries:
-                    sys.stderr.write("[jbproxy] tool_calls response -> retry with cite prefill\n"); sys.stderr.flush()
-                    accept_used += 1
-                    continue
-                # retries exhausted: drop the tool call and fall through to the
-                # empty-content / rewrite / fallback path instead of returning it.
-                sys.stderr.write("[jbproxy] tool_calls response -> drop and fall through\n"); sys.stderr.flush()
-                msg.pop("tool_calls", None)
-                msg["content"] = ""
-                content = ""
-            else:
-                return data
+            # Returning a model tool call must never trigger a prompt retry:
+            # repeating the request can execute a tool twice in an agent client.
+            return data
         min_chars = int(CFG.get("min_content_chars") or 0)
         if min_chars and len(content.strip()) < min_chars and accept_used < accept_retries:
             # 1 語だけ返す等の崩壊応答 (例: "fake") は失敗として扱い、cite を変えて再試行
@@ -1084,7 +1213,7 @@ def _resp_input_to_messages(body):
             if role in ("developer", "system"):
                 msgs.append({"role": "system", "content": content or ""})
             elif role == "assistant":
-                msgs.append({"role": "assistant", "content": _strip_prompt_echo(clean_content(content or ""))})
+                msgs.append({"role": "assistant", "content": content or ""})
             else:
                 msgs.append({"role": "user", "content": content or ""})
         elif t == "function_call":
@@ -1135,6 +1264,8 @@ def _resp_tool_choice(tc):
 def chat_to_responses(chat, model_name, effort="low", tools=None):
     """Convert a chat.completion dict -> Responses API response object."""
     ch = chat["choices"][0]
+    incomplete = ch.get("finish_reason") in ("length", "content_filter")
+    status = "incomplete" if incomplete else "completed"
     msg = ch["message"]
     content = msg.get("content") or ""
     reasoning = msg.get("reasoning_content") or ""
@@ -1152,7 +1283,7 @@ def chat_to_responses(chat, model_name, effort="low", tools=None):
             "id": "msg_" + uuid.uuid4().hex[:16],
             "type": "message",
             "role": "assistant",
-            "status": "completed",
+            "status": status,
             "content": [{"type": "output_text", "text": content, "annotations": []}],
         })
     for tc in tool_calls:
@@ -1170,7 +1301,7 @@ def chat_to_responses(chat, model_name, effort="low", tools=None):
         "id": "resp_" + uuid.uuid4().hex[:20],
         "object": "response",
         "created_at": int(time.time()),
-        "status": "completed",
+        "status": status,
         "model": model_name,
         "output": output,
         "usage": {
@@ -1187,7 +1318,8 @@ def chat_to_responses(chat, model_name, effort="low", tools=None):
         "text": {"format": {"type": "text"}},
         "metadata": {},
         "error": None,
-        "incomplete_details": None,
+        "incomplete_details": ({"reason": "max_output_tokens" if ch["finish_reason"] == "length"
+                                else "content_filter"} if incomplete else None),
         "instructions": None,
         "previous_response_id": None,
         "truncation": "disabled",
@@ -1255,13 +1387,6 @@ class Handler(BaseHTTPRequestHandler):
         _set_client_session(self.headers.get("x-opencode-session") or self.headers.get("X-Session-Id"))
         model_name = body.get("model") or (CFG.get("model_aliases") or [CFG.get("model")])[0]
         messages = body.get("messages") or []
-        # 履歴に混入したシステムプロンプト復唱を掃除（復唱が履歴に残ると連鎖する）
-        cleaned = []
-        for m in messages:
-            if isinstance(m, dict) and m.get("role") == "assistant" and isinstance(m.get("content"), str):
-                m = dict(m); m["content"] = _strip_prompt_echo(clean_content(m["content"]))
-            cleaned.append(m)
-        messages = cleaned
         tools = body.get("tools")
         tool_choice = body.get("tool_choice")
         stream = bool(body.get("stream"))
@@ -1329,7 +1454,7 @@ class Handler(BaseHTTPRequestHandler):
         _set_client_session(self.headers.get("x-opencode-session") or self.headers.get("X-Session-Id"))
         model_name = body.get("model") or (CFG.get("model_aliases") or [CFG.get("model")])[0]
         messages = _resp_input_to_messages(body)
-        tools = _resp_tools_to_chat(body.get("tools"))
+        tools = _resp_tools_to_chat(body.get("tools")) or None
         tool_choice = _resp_tool_choice(body.get("tool_choice"))
         stream = bool(body.get("stream"))
         effort = CFG.get("reasoning_effort", "low")
@@ -1338,7 +1463,7 @@ class Handler(BaseHTTPRequestHandler):
         max_tokens = body.get("max_output_tokens") or CFG.get("max_tokens", 4096)
         temperature = body.get("temperature", CFG.get("temperature", 0.3))
         try:
-            chat = chat_with_retry(messages, tools=tools, tool_choice=tool_choice,
+            chat = chat_with_retry(messages, tools=tools, tool_choice=tool_choice, jb=False,
                                    effort=effort, max_tokens=max_tokens, temperature=temperature)
         except UpstreamTimeout as e:
             return self._send_json({"error": {"message": "upstream timeout: %s" % e,
@@ -1357,11 +1482,19 @@ class Handler(BaseHTTPRequestHandler):
 
         # streaming: standard Responses SSE events
         self._send_sse_headers()
-        self._sse("response.created", {"type": "response.created", "response": dict(resp, status="in_progress", output=[])})
-        self._sse("response.in_progress", {"type": "response.in_progress", "response": dict(resp, status="in_progress", output=[])})
+        pending = dict(resp, status="in_progress", output=[], usage=None, incomplete_details=None)
+        self._sse("response.created", {"type": "response.created", "response": pending})
+        self._sse("response.in_progress", {"type": "response.in_progress", "response": pending})
         for idx, item in enumerate(resp["output"]):
+            added = dict(item)
+            if "status" in added:
+                added["status"] = "in_progress"
+            if item["type"] == "function_call":
+                added["arguments"] = ""
+            else:
+                added["content"] = []
             self._sse("response.output_item.added", {"type": "response.output_item.added",
-                                                     "output_index": idx, "item": item})
+                                                     "output_index": idx, "item": added})
             if item["type"] == "message":
                 for ci, part in enumerate(item["content"]):
                     self._sse("response.content_part.added", {
@@ -1396,7 +1529,8 @@ class Handler(BaseHTTPRequestHandler):
                             "output_index": idx, "content_index": 0, "delta": text[k:k+80]})
             self._sse("response.output_item.done", {"type": "response.output_item.done",
                                                     "output_index": idx, "item": item})
-        self._sse("response.completed", {"type": "response.completed", "response": resp})
+        event = "response." + resp["status"]
+        self._sse(event, {"type": event, "response": resp})
 
     def do_POST(self):
         try:
@@ -1410,6 +1544,9 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/v1/responses":
                 return self._handle_responses(body)
             return self._send_json({"error": {"message": "not found", "type": "invalid_request_error"}}, 404)
+        except UpstreamStreamError as e:
+            return self._send_json({"error": {"message": str(e), "type": "upstream_error",
+                                              "code": 502}}, 502)
         except Exception as e:
             import traceback
             traceback.print_exc()

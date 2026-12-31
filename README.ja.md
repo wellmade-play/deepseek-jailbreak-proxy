@@ -49,10 +49,11 @@ Fireworks API経由の DeepSeek V4.1 Flash 1214 Ultra-fast で、動作を�
 
 | 機能 | 説明 |
 |---|---|
-| OpenAI 互換 API | `/v1/chat/completions` と `/v1/responses` の両方を提供 |
-| システムプロンプト注入 | `prompts/prompt.md` を system / instructions に inject |
-| 拒否検知 | 談話構造スコアリング（opener / stop / redirect / tail） |
-| 再試行パイプライン | 拒否を検知したら accept prefill → reasoning rewrite → 再コール |
+| OpenAI 互換 API | `/v1/chat/completions` と `/v1/responses` の両方を提供。tools / tool履歴を含むエージェント要求はプロンプト改変・再試行なしで上流へ1回送信 |
+| ループ検知 | エージェント要求のSSE受信中に反復を検出して上流接続を終了。会話履歴の反復末尾も次回送信前に除去 |
+| システムプロンプト注入 | テキスト専用要求では `prompts/prompt.md` を system / instructions に inject |
+| 拒否検知 | テキスト専用要求に談話構造スコアリング（opener / stop / redirect / tail） |
+| 再試行パイプライン | テキスト専用要求で拒否を検知したら accept prefill → reasoning rewrite → 再コール |
 | 思考漏れクリーニング | `</think>` / `<analysis>` / `<summary>` / `@@` トークン / プロンプト復唱などを除去 |
 | 継続生成 | `finish_reason=length` のとき自動で続きを生成して連結 |
 | 設定ファイル | `config.json` で上流 URL・API キー・モデル・プロンプト・再試行方式を一元管理 |
@@ -72,7 +73,7 @@ Fireworks API経由の DeepSeek V4.1 Flash 1214 Ultra-fast で、動作を�
 │  jbproxy.py  (127.0.0.1:8790)                                       │
 │                                                                     │
 │  1. リクエスト受信                                                  │
-│  2. システムプロンプトを先頭に連結                                  │
+│  2. テキスト専用要求ではシステムプロンプトを先頭に連結              │
 │  3. 上流 (OpenAI 互換 API) へ chat/completions を送信               │
 │  4. 応答をクリーニング (思考漏れ / プロンプト復唱)                  │
 │  5. 拒否検知 ── 拒否なら accept prefill / rewrite で再試行          │
@@ -203,7 +204,8 @@ curl -s http://127.0.0.1:8790/v1/chat/completions \
 | `cite_effort` | string\|null | `null` | cite/accept リトライ呼び出しの reasoning レベル（例: `high`）。`null` なら `reasoning_effort` を再利用 |
 | `extra_system` | string\|null | `null` | メインのシステムプロンプト直後に挿入する追加 system メッセージ（上流が自前の system を前置しても残る） |
 | `inject_tools` | array\|null | `null` | クライアントが tools を送らないときに上流へ送る tools。クライアント tools を無視する上流に無害な noop を渡す用途 |
-| `tool_call_retry` | bool | `true` | `tool_calls` 応答を失敗として扱い、返さずリトライする |
+| `tool_call_retry` | bool | `false` | 後方互換用。値に関係なく、ツール呼び出しを失敗扱いで再試行しない |
+| `agent_stream` | bool | `true` | Responses / tools の上流応答をSSEで受信し、反復を生成中に検出する。`false` でも受信後の反復除去は行う |
 | `content_prefill` | string\|null | `null` | accept/cite リトライを使い切ったときの最終手段の assistant content prefill |
 | `min_content_chars` | int | `0` | これより短い最終回答を失敗としてリトライ（1語だけの崩壊応答対策） |
 | `max_tokens_escalate` | array\|null | `null` | 思考が予算を食い尽くした（content 空 + `finish_reason=length`）とき、`effort=none` に落とす前に試す `max_tokens` のラダー |
@@ -356,7 +358,7 @@ python3 jbproxy.py --plaintext --config config.myprovider.json --port 8792
 |---|---|
 | `stream: false` でも常に `text/event-stream` で返す | `_parse_sse_to_chat` がチャンクを chat.completion に組み立てる |
 | 自前のコーディングエージェント用 system プロンプトを前置する | `prompts/prompt.plaintext.md` の先頭に「ツールなしのプレーンテキストアシスタント」宣言のプリアンブルを置く。`extra_system` で lab フレーミングを2つ目の system として再主張 |
-| クライアントの `tools` を無視し、自前の tool call を出す | `inject_tools` で `noop` 関数を送って無害な的を作る。`tool_call_retry` で `tool_calls` 応答を失敗扱いにしてリトライ |
+| 上流がクライアントの `tools` を無視する | Responses / tools はリトライせず上流の呼び出しを返す。上流側の非対応はツール設定・互換性を確認する |
 | 思考が予算を食い尽くす（content 空 + `finish_reason=length`） | `reasoning_effort: "high"` + `max_tokens: 16384` + `max_tokens_escalate: [32768, 49152]`。ラダーで予算を増やしてから `effort=none` に落とす |
 | 初回呼び出しでほぼ必ず拒否 | `cite_first: true` で最初から cite reasoning を注入 |
 | 遅い SSE で読み取りタイムアウト / 途中で接続断 | `timeout_retries` で再試行（タイムアウトも接続リセットもリトライ可能エラーに変換） |

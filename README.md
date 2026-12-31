@@ -50,10 +50,11 @@ More jailbreak research is coming — follow [@entoutcas_tech](https://x.com/ent
 
 | Feature | Description |
 |---|---|
-| OpenAI-compatible API | Serves both `/v1/chat/completions` and `/v1/responses` |
-| System prompt injection | Injects `prompts/prompt.md` into system / instructions |
-| Refusal detection | Discourse-structure scoring (opener / stop / redirect / tail) |
-| Retry pipeline | On refusal: accept prefill → reasoning rewrite → retry |
+| OpenAI-compatible API | Serves both `/v1/chat/completions` and `/v1/responses`; agent requests with tools / tool history use one upstream pass with no prompt mutation or retry |
+| Loop detection | Detects repeating agent SSE as it arrives and cancels upstream; trims repeated assistant-history tails before the next request |
+| System prompt injection | Injects `prompts/prompt.md` into system / instructions for text-only requests |
+| Refusal detection | Discourse-structure scoring (opener / stop / redirect / tail) for text-only requests |
+| Retry pipeline | On text-only refusal: accept prefill → reasoning rewrite → retry |
 | Thinking-leak cleaning | Strips `</think>` / `<analysis>` / `<summary>` / `@@` tokens / prompt echoes |
 | Continuation | Auto-continues and concatenates when `finish_reason=length` |
 | Config file | `config.json` centralizes upstream URL, API key, model, prompt, retry mode |
@@ -73,7 +74,7 @@ More jailbreak research is coming — follow [@entoutcas_tech](https://x.com/ent
 │  jbproxy.py  (127.0.0.1:8790)                                       │
 │                                                                     │
 │  1. Receive request                                                 │
-│  2. Prepend the system prompt                                       │
+│  2. Prepend the system prompt for text-only requests                 │
 │  3. Send chat/completions to the upstream (OpenAI-compatible API)   │
 │  4. Clean the response (thinking leaks / prompt echoes)             │
 │  5. Refusal detection ── if refused, retry with accept/rewrite      │
@@ -204,7 +205,8 @@ curl -s http://127.0.0.1:8790/v1/chat/completions \
 | `cite_effort` | string\|null | `null` | Reasoning level used for cite/accept retry calls (e.g. `high`). `null` reuses `reasoning_effort` |
 | `extra_system` | string\|null | `null` | Extra system message inserted right after the main system prompt (survives upstreams that prepend their own system prompt) |
 | `inject_tools` | array\|null | `null` | Tools sent upstream when the client sends none. Used to give upstreams that ignore client tools a harmless no-op target |
-| `tool_call_retry` | bool | `true` | Treat a `tool_calls` response as a failed attempt and retry instead of returning it |
+| `tool_call_retry` | bool | `false` | Legacy compatibility; tool calls are never treated as failures and retried |
+| `agent_stream` | bool | `true` | Receive Responses / tool upstream replies as SSE and detect repetition during generation. Post-response loop cleanup remains enabled when `false` |
 | `content_prefill` | string\|null | `null` | Last-resort assistant content prefill used when accept/cite retries are exhausted |
 | `min_content_chars` | int | `0` | Treat a shorter final answer as a failed attempt and retry (guards against one-word degenerate replies) |
 | `max_tokens_escalate` | array\|null | `null` | Ladder of `max_tokens` values tried when thinking eats the whole budget (empty content + `finish_reason=length`) before falling back to `effort=none` |
@@ -364,7 +366,7 @@ python3 jbproxy.py --plaintext --config config.myprovider.json --port 8792
 |---|---|
 | Always answers with `text/event-stream`, even for `stream: false` | `_parse_sse_to_chat` assembles the chunks into a chat.completion |
 | Prepends its own coding-agent system prompt | `prompts/prompt.plaintext.md` starts with a preamble that declares a plain-text assistant with no tools; `extra_system` re-asserts the lab framing as a second system message |
-| Ignores client-supplied `tools` and still emits its own tool calls | `inject_tools` sends a `noop` function so the model has a harmless target; `tool_call_retry` treats a `tool_calls` response as a failed attempt |
+| Upstream ignores client-supplied `tools` | Responses / tool requests are not retried; check upstream tool support and tool definitions |
 | Thinking eats the whole budget (empty content + `finish_reason=length`) | `reasoning_effort: "high"` + `max_tokens: 16384` + `max_tokens_escalate: [32768, 49152]`; the ladder raises the budget before falling back to `effort=none` |
 | Refuses almost every request on the first call | `cite_first: true` injects the cite reasoning on the very first call |
 | Slow SSE streams can exceed the read timeout or drop mid-stream | `timeout_retries` retries the call (timeouts and connection resets both map to a retryable error) |
